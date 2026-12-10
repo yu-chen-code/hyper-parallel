@@ -388,6 +388,11 @@ def model_reshard(
                 model_part.set_reshard_after_backward(True)
 
 
+def defer_fsdp_replica_sync(fsdp_config: Any, dp_replicate_size: int, num_micro_steps: int) -> bool:
+    """Whether the optimizer step reduces replica gradients after accumulating shards."""
+    return fsdp_config.dp_shard_size > 1 and dp_replicate_size > 1 and num_micro_steps > 1
+
+
 def configure_fsdp_gradient_sync(
     hsdp_model_parts: List[Any],
     fsdp_config: Any,
@@ -405,11 +410,11 @@ def configure_fsdp_gradient_sync(
             fsdp_config.requires_grad_sync
             or is_last_micro_batch
         )
-        is_hsdp = dp_replicate_size > 1
+        defer_replica_sync = defer_fsdp_replica_sync(fsdp_config, dp_replicate_size, num_micro_steps)
         for model_part in hsdp_model_parts:
             model_part.set_requires_gradient_sync(requires_gradient_sync)
             model_part.set_is_last_backward(is_last_micro_batch)
-            if is_hsdp:
+            if defer_replica_sync:
                 model_part.set_requires_all_reduce(is_last_micro_batch)
 
 
@@ -417,5 +422,6 @@ __all__ = [
     "FSDPRuntimeDiagnostics",
     "build_fsdp_runtime_diagnostics",
     "configure_fsdp_gradient_sync",
+    "defer_fsdp_replica_sync",
     "model_reshard",
 ]

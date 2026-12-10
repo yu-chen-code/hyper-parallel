@@ -43,6 +43,7 @@ from torch import nn
 
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.pass_config import PassConfig
+from hyper_parallel.compile.replica_gradients import ReplicaGradients
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
     SharedCompressedAttentionState,
 )
@@ -52,6 +53,7 @@ from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models._transformers.checkpoint_loader import CheckpointManager
 from hyper_parallel.models.build_options import FSDP2Config, FSDP2MixedPrecisionConfig
+from hyper_parallel.trainer.base import BaseTrainer
 
 os.environ["HYPER_PARALLEL_PLATFORM"] = "torch"
 
@@ -291,8 +293,8 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         for actual, grad in zip(model.parameters(), expected_grads):
             torch.testing.assert_close(actual.grad, grad.float(), rtol=0, atol=0)
 
-    def test_self_built_hsdp_rejects_gradient_dtype_conversion(self) -> None:
-        """Use the resolved replica degree for a mesh built without MeshContext."""
+    def test_self_built_hsdp_accepts_gradient_dtype_conversion(self) -> None:
+        """HSDP still applies the requested gradient dtype after resolving its mesh."""
         config = FSDP2Config(
             wrapper_class=["Linear"], mix_precision=FSDP2MixedPrecisionConfig(reduce_dtype="float32"),
         )
@@ -311,9 +313,72 @@ class TestGraphCompilerForwardBackward(unittest.TestCase):
         ):
             dist.is_initialized.return_value = True
             dist.get_world_size.return_value = 4
-            with self.assertRaisesRegex(ValueError, "requires one DP/EDP replica"):
-                compiler.compile(x=x.bfloat16(), y=y.bfloat16())
+            compiler.compile(x=x.bfloat16(), y=y.bfloat16())
         self.assertEqual(compiler.pass_config.dp_replicate_degree, 2)
+        self.assertTrue(compiler.is_compiled)
+        self.assertTrue(compiler._mixed_precision.has_param_or_grad_casts)
+
+    def test_replica_gradients_sync_only_after_accumulation(self):
+        """Reduce pending BF16 shards once, while exposing single-replica gradients per microbatch."""
+        replicas = ReplicaGradients({0: ("dense", "sum"), 2: ("experts", "sum")})
+        first = torch.tensor([1, 2], dtype=torch.bfloat16)
+        second = torch.tensor([3, 4], dtype=torch.bfloat16)
+        with patch.object(replicas._graph, "forward", side_effect=lambda *args: args) as reduce:
+            pending = replicas.accumulate([first.clone(), first, second.clone()], synchronize=False)
+            self.assertIsNone(pending[0])
+            self.assertIs(pending[1], first)
+            self.assertIsNone(pending[2])
+            replicas.accumulate([first, first, second], synchronize=False)
+            reduce.assert_not_called()
+
+            final = replicas.accumulate([second, second, first], synchronize=True)
+            reduce.assert_called_once()
+            torch.testing.assert_close(final[0], 2 * first + second, rtol=0, atol=0)
+            torch.testing.assert_close(final[2], first + 2 * second, rtol=0, atol=0)
+            self.assertIs(final[1], second)
+            self.assertEqual(replicas._partials, {})
+
+    def test_trainer_releases_replica_gradient_on_final_microbatch(self):
+        """The trainer defers only replica shards until the final backward."""
+        model = _make_model()
+        x, y = _fixed_batch()
+        expected = torch.autograd.grad(_mse_train_fn(model, x=x, y=y), tuple(model.parameters()))
+        compiler = GraphCompiler(model, _mse_train_fn, PassConfig(fsdp_enabled=True), device=torch.device("cpu"))
+        trainer = SimpleNamespace(
+            graph_compiler=compiler,
+            config=SimpleNamespace(fsdp_config=FSDP2Config(dp_shard_size=2)),
+            mesh=SimpleNamespace(dp_replicate_size=2),
+            hsdp_model_parts=[MagicMock()],
+        )
+
+        def simulate_partition(graph, **kwargs):
+            """Return the deferred-replica metadata normally produced by FSDPPass."""
+            self.assertTrue(kwargs["defer_replica_all_reduce"])
+            graph.meta["deferred_replica_gradients"] = {0: ("replica", "sum")}
+            return graph
+
+        BaseTrainer._configure_fsdp_gradient_sync(trainer, 0, 2)
+        with patch("hyper_parallel.compile.compiler.PassPipeline.from_config") as pipeline:
+            pipeline.return_value.run.side_effect = simulate_partition
+            compiler.compile(x=x, y=y)
+
+        with patch.object(compiler._replica_gradients._graph, "forward", side_effect=lambda *args: args) as reduce:
+            compiler.forward_backward(x=x, y=y)
+            self.assertIsNone(model.weight.grad)
+            torch.testing.assert_close(model.bias.grad, expected[1])
+            reduce.assert_not_called()
+
+            BaseTrainer._configure_fsdp_gradient_sync(trainer, 1, 2)
+            compiler.forward_backward(x=x, y=y)
+            reduce.assert_called_once()
+            torch.testing.assert_close(model.weight.grad, 2 * expected[0])
+            torch.testing.assert_close(model.bias.grad, 2 * expected[1])
+
+        BaseTrainer._configure_fsdp_gradient_sync(trainer, 0, 2)
+        compiler.forward_backward(x=x, y=y)
+        self.assertTrue(compiler._replica_gradients._partials)
+        BaseTrainer._configure_fsdp_gradient_sync(trainer, 0, 2)
+        self.assertEqual(compiler._replica_gradients._partials, {})
 
     def test_compile_attaches_checkpoint_shard_metadata(self) -> None:
         """Compiled parameters expose the layout HF export and DCP consume."""

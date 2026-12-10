@@ -149,6 +149,9 @@ def tag_gradient_identity(wait: fx.Node, param_name: str, state_idx: int) -> Non
         node.meta.update(param_name=param_name, state_idx=state_idx)
         if not node.args or not isinstance(node.args[0], fx.Node):
             break
+        if node.meta.get("comm_type") == "source_all_reduce":
+            node = node.args[0].args[0]  # Skip the source collective's contiguous input.
+            continue
         node = node.args[0]
 
 
@@ -560,6 +563,7 @@ class FSDPPass(GraphPass):
         self._fsdp_plan = kwargs.get("fsdp_plan")
         self._gradient_reductions = dict(kwargs.get("gradient_reductions", {}))
         self._source_gradient_groups = dict(kwargs.get("source_gradient_groups", {}))
+        self._defer_replica_all_reduce = kwargs.get("defer_replica_all_reduce", False)
         self._dp_replicate_group_name = kwargs.get(
             "dp_replicate_group_name", self._dp_replicate_group_name
         )
@@ -1240,6 +1244,7 @@ class FSDPPass(GraphPass):
         )
 
         new_returned = list(returned)
+        deferred = {}
         # ``train_fn`` may append the traced ``loss_dict`` outputs AFTER the
         # gradients (see ``trace_model_graph``); those are not gradients and
         # must stay outside the reduce_scatter range.
@@ -1284,10 +1289,13 @@ class FSDPPass(GraphPass):
             else:
                 continue
 
+            reduction = self._gradient_reductions.get(fqn, _DEFAULT_GRADIENT_REDUCTION)
+            replicate_group = spec.replicate_group_name
+            if self._defer_replica_all_reduce and replicate_group and spec.replicate_degree > 1:
+                deferred[i - 1] = (replicate_group, reduction.reduce_op)
+                replicate_group = None
             reduction_info = _GradReductionInfo(
-                group_name, degree, self._gradient_reductions.get(fqn, _DEFAULT_GRADIENT_REDUCTION),
-                replicate_group_name=spec.replicate_group_name,
-                replicate_degree=spec.replicate_degree,
+                group_name, degree, reduction, replicate_group, spec.replicate_degree,
             )
             with graph.inserting_before(output_node):
                 new_returned[i] = self._build_grad_reduction_nodes(
@@ -1296,15 +1304,12 @@ class FSDPPass(GraphPass):
                     reduction_info,
                     replicated=replicated,
                     pad_info=pad_info,
+                    source_group=self._source_gradient_groups.get(fqn),
                 )
                 tag_gradient_identity(new_returned[i], fqn, state_idx)
-                source_group = self._source_gradient_groups.get(fqn)
-                if source_group is not None:
-                    new_returned[i] = self._insert_source_gradient_reduction(
-                        graph, new_returned[i], source_group
-                    )
-                tag_gradient_identity(new_returned[i], state_fqns[state_idx], state_idx)
 
+        if deferred:
+            graph_module.meta["deferred_replica_gradients"] = deferred
         output_node.args = (type(returned)(new_returned),) + tuple(output_node.args[1:])
 
         return graph_module
@@ -1344,6 +1349,7 @@ class FSDPPass(GraphPass):
         info: _GradReductionInfo,
         replicated: bool = False,
         pad_info: Optional[_PaddedParam] = None,
+        source_group: Optional[str] = None,
     ) -> fx.Node:
         """Build and return the waited gradient-reduction node for ``grad_node``.
 
@@ -1369,8 +1375,7 @@ class FSDPPass(GraphPass):
         """
         group_name, degree = info.group_name, info.degree
         replicate_group = info.replicate_group_name
-        replicate_degree = info.replicate_degree
-        has_replicate = bool(replicate_group) and replicate_degree > 1
+        has_replicate = bool(replicate_group) and info.replicate_degree > 1
         emitted = False
         reduced = grad_node
         if info.reduction.scale is not None:
@@ -1397,8 +1402,6 @@ class FSDPPass(GraphPass):
             ar_node.meta["comm_group"] = group_name
             reduced = ar_node
             emitted = True
-            if has_replicate:
-                reduced = self._insert_wait(graph, reduced)
         elif not replicated and degree > 1:
             # Matmul backward can return a transposed view on NPU, including dense router weights.
             reduced = graph.call_function(torch.ops.aten.contiguous.default, args=(reduced,))
@@ -1419,11 +1422,12 @@ class FSDPPass(GraphPass):
             rs_node.meta["autograd_backward"] = True
             reduced = rs_node
             emitted = True
-            # A following replicate-axis all_reduce runs on another stream, so
-            # wait first; otherwise only the final node is waited on below.
-            if has_replicate:
-                reduced = self._insert_wait(graph, reduced)
 
+        if emitted and (source_group or has_replicate):
+            reduced = self._insert_wait(graph, reduced)
+            emitted = False
+        if source_group is not None:
+            reduced = self._insert_source_gradient_reduction(graph, reduced, source_group)
         if has_replicate:
             ar_node = graph.call_function(
                 _c10d_functional.all_reduce,
@@ -1431,7 +1435,7 @@ class FSDPPass(GraphPass):
             )
             ar_node.meta["comm_type"] = "dp_all_reduce"
             ar_node.meta["comm_group"] = replicate_group
-            ar_node.meta["dp_replicate_degree"] = replicate_degree
+            ar_node.meta["dp_replicate_degree"] = info.replicate_degree
             ar_node.meta["autograd_backward"] = True
             reduced = ar_node
             emitted = True

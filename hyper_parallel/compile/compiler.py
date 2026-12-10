@@ -53,6 +53,7 @@ from hyper_parallel.models.external_state import get_model_external_state
 from . import checkpoint_metadata, optimizer_state
 from .graph_parallel_plan import GraphParallelPlan
 from .mixed_precision import GraphMixedPrecision
+from .replica_gradients import ReplicaGradients
 from .pass_config import (
     GradientReduction,
     PassConfig,
@@ -144,6 +145,8 @@ class GraphCompiler:
         self._fsdp_config = getattr(trainer_config, 'fsdp_config', None)
         self._fp32_main_params = getattr(getattr(trainer_config, "optimizer", None), "fp32_main_params", False)
         self._mixed_precision: Optional[GraphMixedPrecision] = None
+        self._requires_replica_sync: Optional[bool] = None
+        self._replica_gradients: Optional[ReplicaGradients] = None
         self._parameter_meshes = {}
         self._parameter_groups = {}
         self._parameter_shapes = {}
@@ -338,9 +341,8 @@ class GraphCompiler:
         # Module I/O casts can still apply with the existing communication schedule.
         if not mixed_precision.has_param_or_grad_casts:
             return mixed_precision
-        replicate_degree = self.pass_config.dp_replicate_degree or mesh.dp_replicate_size
-        if max(replicate_degree, self._expert_replicate_degree, mesh.cp_size) > 1:
-            raise ValueError("Graph FSDP mixed precision requires one DP/EDP replica and CP=1")
+        if mesh.cp_size > 1:
+            raise ValueError("Graph FSDP mixed precision requires CP=1")
         if self.pass_config.pp_enabled or not config.requires_grad_sync or config.replicate_params:
             raise ValueError(
                 "Graph FSDP mixed precision does not support PP, deferred gradient sync or replicate_params"
@@ -422,6 +424,9 @@ class GraphCompiler:
         self._compile_started = True
         # Partitioning passes may return a new GraphModule.
         joint_graph.graph_module = pipeline.run(joint_graph.graph_module, **pass_kwargs)
+        replicas = joint_graph.graph_module.meta.get("deferred_replica_gradients")
+        if replicas:
+            self._replica_gradients = ReplicaGradients(replicas)
 
         if joint_graph.input_guards is not None:
             joint_graph.input_guards.refresh()
@@ -482,6 +487,12 @@ class GraphCompiler:
     def attach_source_shard_metadata(self) -> None:
         """Annotate live parameter shards for checkpointing before compile."""
         checkpoint_metadata.attach_source_shard_metadata(self)
+
+    def set_requires_replica_sync(self, required: bool, *, new_step: bool = False) -> None:
+        """Set whether this microbatch finishes the replica gradient reduction."""
+        self._requires_replica_sync = required
+        if new_step and self._replica_gradients is not None:
+            self._replica_gradients.reset()
 
     def forward_backward(self, **inputs: Any) -> Any:
         """
@@ -1074,10 +1085,15 @@ class GraphCompiler:
 
     def _build_fsdp_plan(self) -> Optional[FsdpPlan]:
         """Build per-parameter shard policies for the FSDP pass."""
-        specs = {
-            name: FsdpParamSpec(group, degree)
-            for name, (group, degree) in self._parameter_groups.items()
-        }
+        specs = {}
+        for name, (group, degree) in self._parameter_groups.items():
+            mesh = self._parameter_meshes[name]
+            replicas = self._first_dim(mesh.mesh_dim_names, ("fsdp_replicate", "dp_replicate"))
+            specs[name] = FsdpParamSpec(
+                group, degree,
+                replicate_group_name="dp_replicate" if replicas else None,
+                replicate_degree=mesh.size(mesh.mesh_dim_names.index(replicas)) if replicas else 1,
+            )
         if self._expert_param_names:
             if self._expert_fsdp_mesh is None or self._expert_shard_degree is None:
                 raise ValueError("Expert parameters require fsdp_moe_mesh['edp_shard']")
@@ -1107,6 +1123,8 @@ class GraphCompiler:
 
         if self.pass_config.fsdp_enabled:
             kwargs["fsdp_group_name"] = "fsdp"
+            if self._requires_replica_sync is not None:
+                kwargs["defer_replica_all_reduce"] = True
             fsdp_plan = self._build_fsdp_plan()
             if fsdp_plan is not None:
                 kwargs["fsdp_plan"] = fsdp_plan
@@ -1209,9 +1227,13 @@ class GraphCompiler:
             )
 
         precision = self._mixed_precision
+        if self._replica_gradients is not None:
+            grads = self._replica_gradients.accumulate(grads, self._requires_replica_sync is not False)
         use_main = precision is not None and precision.policy.apply_grad_on_fp32_main_grad
         attribute = "main_grad" if use_main else "grad"
         for param, grad in zip(trainable, grads):
+            if grad is None:
+                continue
             if precision is not None and not use_main:
                 # Eager rounds each reduced microbatch before adding to storage-dtype .grad.
                 grad = grad.to(param.dtype)
