@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 import hashlib
 import logging
 import os
@@ -77,6 +78,33 @@ class HostEngramState:
         self.optimizer = None
         self.sparse_optimizer = None
         self.norm_shard_plan = None
+
+    def bind_graph_layouts(self, layouts) -> None:
+        """Count graph shards using the same coverage rules as eager DTensors."""
+        self.norm_shard_plan = build_norm_shard_plan(
+            self.model, self.parameters.values(), self.mesh_context, layouts,
+        )
+
+    def accumulate_graph_gradient(self, name, chunks) -> None:
+        """Hand the graph's row gradients to the ordinary sparse optimizer."""
+        table = self.tables[name.removesuffix(".weight")]
+        for ids, rows, requests in chunks:
+            table.lookup_requests += requests
+            table.lookup_unique_ids += ids.numel()
+            table.host_to_device_bytes += rows.numel() * table.lookup_compute_dtype.itemsize
+            table.append_rows(ids, rows)
+
+    @contextmanager
+    def capture_graph_gradients(self):
+        """Return row pairs as joint graph outputs without mutating live sparse buffers."""
+        rows = {}
+        try:
+            for name, table in self.tables.items():
+                table.graph_rows = rows[f"{name}.weight"] = []
+            yield rows
+        finally:
+            for table in self.tables.values():
+                table.graph_rows = None
 
     def check_identities(self) -> None:
         """Reject FSDP, loading or dtype conversion that replaced a Host parameter."""

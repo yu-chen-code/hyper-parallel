@@ -19,7 +19,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 from hyper_parallel.distributed.vocab_parallel import vocab_lookup
-from hyper_parallel.distributed.vocab_parallel.validation import communication_device
+from hyper_parallel.distributed.vocab_parallel.validation import communication_device, stage_reduce_scalar
 
 from .ngram_hash_mapping import NgramHashMapping
 
@@ -100,7 +100,7 @@ class HostRowsFn(torch.autograd.Function):
 
     @staticmethod
 
-    def forward(ctx: Any, weight: torch.Tensor, local_ids: torch.Tensor, table: Any) -> torch.Tensor:
+    def forward(ctx: Any, weight: torch.Tensor, local_ids: torch.Tensor, table: Any, requests: int) -> torch.Tensor:
         """Gather touched CPU rows and retain their local IDs for backward.
 
         Args:
@@ -108,14 +108,16 @@ class HostRowsFn(torch.autograd.Function):
             weight: CPU owner-local table parameter.
             local_ids: Owner-local row IDs.
             table: Owner-local Host Engram table.
+            requests: Number of row requests before deduplication.
         """
         ctx.table = table
+        ctx.requests = requests
         ctx.save_for_backward(local_ids)
         return weight.index_select(0, local_ids)
 
     @staticmethod
 
-    def backward(ctx: Any, grad_rows: torch.Tensor) -> tuple[None, None, None]:
+    def backward(ctx: Any, grad_rows: torch.Tensor) -> tuple[None, None, None, None]:
         """Append touched row gradients without constructing a dense weight grad.
 
         Args:
@@ -123,8 +125,12 @@ class HostRowsFn(torch.autograd.Function):
             grad_rows: Gradient values for requested rows.
         """
         (local_ids,) = ctx.saved_tensors
-        ctx.table.append_rows(local_ids, grad_rows.float().contiguous())
-        return None, None, None
+        rows = (local_ids, grad_rows.float().contiguous())
+        if ctx.table.graph_rows is None:
+            ctx.table.append_rows(*rows)
+        else:
+            ctx.table.graph_rows.append((*rows, ctx.requests))
+        return None, None, None, None
 
 
 def host_lookup(table: Any, global_ids: torch.Tensor) -> torch.Tensor:
@@ -141,19 +147,29 @@ def host_lookup(table: Any, global_ids: torch.Tensor) -> torch.Tensor:
         raise RuntimeError("Host Engram weight must remain CPU FP32")
     flat_ids = global_ids.reshape(-1).long()
     unique_ids, inverse = torch.unique(flat_ids, sorted=True, return_inverse=True)
-    table.lookup_requests += flat_ids.numel()
-    table.lookup_unique_ids += unique_ids.numel()
+    capturing = table.graph_rows is not None
 
     def lookup_owner_rows(local_ids: torch.Tensor) -> torch.Tensor:
-        owner_values = HostRowsFn.apply(table.weight, local_ids.to("cpu"), table)
+        owner_values = HostRowsFn.apply(table.weight, local_ids.to("cpu"), table, flat_ids.numel())
         transfer_values = owner_values.to(table.lookup_compute_dtype)
         value_bytes = transfer_values.numel() * transfer_values.element_size()
-        table.host_to_device_bytes += value_bytes
+        if not capturing:
+            table.host_to_device_bytes += value_bytes
         if partition.vp_size > 1:
             table.forward_a2a_bytes += unique_ids.numel() * unique_ids.element_size() + value_bytes
         return transfer_values.to(global_ids.device)
 
-    unique_values = vocab_lookup(unique_ids, lookup_owner_rows, partition=partition, sorted_ids=True)
+    if capturing:
+        # VP=1: keep the stage-wide bounds check in the graph without reading
+        # a data-dependent scalar in Python during tracing.
+        invalid = ((flat_ids < 0) | (flat_ids >= partition.logical_rows)).any().int()
+        stage_reduce_scalar(invalid, partition.mesh_context, dist.ReduceOp.MAX)
+        torch._assert_async(invalid.cpu() == 0, "Host Engram row outside the logical table")
+        unique_values = lookup_owner_rows(unique_ids)
+    else:
+        table.lookup_requests += flat_ids.numel()
+        table.lookup_unique_ids += unique_ids.numel()
+        unique_values = vocab_lookup(unique_ids, lookup_owner_rows, partition=partition, sorted_ids=True)
     return unique_values.index_select(0, inverse).reshape(*global_ids.shape, table.width)
 
 
