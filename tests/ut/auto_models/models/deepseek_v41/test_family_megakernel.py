@@ -28,6 +28,8 @@ from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_mega_grouped_experts import EPMegaGroupedExperts
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsModule
 from hyper_parallel.components.modules import GroupedExperts
+from hyper_parallel.components.modules.moe.router import Gate
+from hyper_parallel.models.deepseek_v41.deepseek_v41_spec import MODEL_SPEC
 from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel import (
     replace_deepseek_v41_grouped_experts,
 )
@@ -56,6 +58,25 @@ class TestV41MegaFamily(unittest.TestCase):
             "hidden_size": 16, "moe_intermediate_size": 24, "n_routed_experts": 4,
             "num_experts_per_tok": 2, "num_hidden_layers": 4, "swiglu_limit": 1.5,
         })
+
+    @arg_mark(
+        plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",
+        card_mark="onecard", essential_mark="essential",
+    )
+    def test_tp_keeps_packed_experts_local_with_sequence_aware_gate(self) -> None:
+        """Feature: V4.1 TP with local routed experts.
+        Description: Inspect the adapter defaults for local TP, SP and extended EP.
+        Expectation: Only TP without EP selects the gate and local grouped expert pair.
+        """
+        for tp, ep, sp in ((True, False, True), (True, False, False), (True, True, True), (False, False, False)):
+            context = {"tp": tp, "ep": ep, "sequence_parallel": sp}
+            requests = MODEL_SPEC.replacements(model=nn.Module(), context=context)
+            routed = {path: request.target for request in requests for path in request.match if ".mlp." in path}
+            expected = {
+                "model.layers.*.mlp.gate": Gate,
+                "model.layers.*.mlp.experts": replace_deepseek_v41_grouped_experts,
+            }
+            self.assertEqual(routed, expected if tp and not ep else {})
 
     @arg_mark(
         plat_marks=["cpu_linux", "cpu_windows", "cpu_macos"], level_mark="level0",

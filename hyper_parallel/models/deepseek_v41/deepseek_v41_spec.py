@@ -17,6 +17,7 @@
 from hyper_parallel.models.adapter_spec import ModelAdapterSpec
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2 import CompressedSparseAttention2
 from hyper_parallel.components.modules.engram import Engram
+from hyper_parallel.components.modules.moe.router import Gate
 from hyper_parallel.models.replacement import ModuleReplacementRequest
 from hyper_parallel.models.registry import register_custom_model
 from hyper_parallel.models.deepseek_v41.adapter.conversion.checkpoint_mapping import (
@@ -86,6 +87,14 @@ def _replacements(model, context):
         match=("model.layers.*.self_attn",), target=CompressedSparseAttention2,
         module_type=DeepseekV41Attention,
     )]
+    if context.get("tp") and not context.get("ep"):
+        requests.append(ModuleReplacementRequest(match=("model.layers.*.mlp.gate",), target=Gate))
+        # Contiguous TP shards cannot pair the packed gate/up halves. Local
+        # grouped experts keep both projections intact on each TP rank.
+        requests.append(ModuleReplacementRequest(
+            match=("model.layers.*.mlp.experts",),
+            target=_load_expert_parallel().replace_deepseek_v41_grouped_experts,
+        ))
     backend = getattr(getattr(model, "config", None), "engram_storage_backend", "device")
     needs_engram_binding = (
         context.get("vp") or context.get("cp")
