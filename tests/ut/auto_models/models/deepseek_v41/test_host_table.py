@@ -26,6 +26,7 @@ import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 from safetensors.torch import save_file
 
+from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.components.modules.engram import EngramModule, NgramHashMapping, Engram
 from hyper_parallel.components.checkpoint.weight_conversion import WeightRenaming
 from hyper_parallel.components.modules.engram.host_engram import HostEngramModule
@@ -76,6 +77,33 @@ class TestHostEngramTable(unittest.TestCase):
         self.assertEqual(pending.dtype, torch.float32)
         torch.testing.assert_close(pending.to_dense()[2], torch.tensor([2.0, 2.0]))
 
+    def test_graph_returns_only_touched_rows(self):
+        """Feature: Joint graph Host Engram.
+        Description: Replay the graph with repeated IDs and a different number of unique rows.
+        Expectation: No dense table gradient or trace-time updates, exact sparse accumulation.
+        """
+        model = torch.nn.Module()
+        model.embed = HostEngramTable(
+            source_weight=torch.nn.Parameter(torch.empty((16, 2), device="meta")), logical_rows=15,
+        )
+        model.embed.bind_planned_shard(vp_rank=0, vp_size=1, compute_dtype=torch.bfloat16)
+        state = DeepseekV41HostState(model, {"embed": model.embed}, None)
+        model._hp_external_state = state
+        torch.utils.swap_tensors(model.embed.weight, torch.nn.Parameter(torch.arange(32).float().view(16, 2)))
+        compiler = GraphCompiler(model, lambda module, ids: module.embed(ids).float().sum(), device=torch.device("cpu"))
+        ids = torch.tensor([2, 10, 2])
+        compiler.compile(ids=ids)
+        self.assertFalse(model.embed.pending_chunks)
+        compiler.forward_backward(ids=ids)
+        compiler.forward_backward(ids=torch.tensor([2, 2, 2]))
+        self.assertIsNone(model.embed.weight.grad)
+        self.assertEqual(model.embed.lookup_requests, 6)
+        self.assertEqual(model.embed.lookup_unique_ids, 3)
+        pending = model.embed.coalesce_pending()
+        self.assertEqual(pending.dtype, torch.float32)
+        torch.testing.assert_close(pending.indices(), torch.tensor([[2, 10]]))
+        torch.testing.assert_close(pending.values(), torch.tensor([[5., 5.], [1., 1.]]))
+
     def test_host_precision_modes_require_matching_reduction(self):
         """Accept the two supported dense precision policies.
 
@@ -88,7 +116,8 @@ class TestHostEngramTable(unittest.TestCase):
             cast_forward_inputs=False, output_dtype=None,
         )
         manager = SimpleNamespace(config=SimpleNamespace(mix_precision=precision))
-        setup = SimpleNamespace(fp32_main_params=False)
+        setup = SimpleNamespace(fp32_main_params=False, strategy_config=manager.config)
+        _validate_external_state_build(object(), False, setup, None, torch.bfloat16)
         _validate_external_state_build(object(), False, setup, manager, torch.bfloat16)
         with self.assertRaisesRegex(ValueError, "bfloat16 reduction policy"):
             precision.reduce_dtype = "float32"
