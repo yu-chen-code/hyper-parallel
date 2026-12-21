@@ -1,5 +1,9 @@
 # DeepSeek V4.1 Graph Training
 
+For paired multimodal runs on eight Ascend devices with EP8 and FSDP8, see
+[the RSI training example](dsv41_rsi/README.md). It has a separate launcher
+and leaves the text-only recipes below unchanged.
+
 This example runs native `TextTrainer` / `GraphCompiler` training on eight Ascend
 NPUs with **FSDP4 + TP2/SP + EP2** (expert EDP4), BF16, sequence length 2304,
 micro batch size 1, global batch size 8, and 30 Muon optimizer steps. Full
