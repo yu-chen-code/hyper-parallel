@@ -131,6 +131,9 @@ class CompileConfig:
     requires torch >= 2.10 and ``TORCHINDUCTOR_NPU_BACKEND=dvm`` to be set
     before torch_npu is imported; the graph-mode projection enables the
     ``regional`` Inductor pass.
+    ``fsdp_vlm_reuse`` enables joint-graph FSDP buckets, shared vision weights and
+    projection reuse on compatible VLM graphs. It retains replicas through backward.
+    ``fsdp_prefetch_depth`` sets the lookahead for both phases of this graph only.
     Eager FSDP2 module prefetch depths do not configure these graph passes.
     ``aclgraph_mode`` optionally records NPU joint-graph regions, with static
     replay guards or coordinated dynamic recapture. It defaults to ``"off"``.
@@ -150,6 +153,8 @@ class CompileConfig:
     dynamo_cache_size_limit: int = 256
     # Joint-graph input paths, e.g. model_inputs.input_ids: [0, 1].
     dynamic_arg_dims: Optional[dict[str, Union[int, list[int]]]] = None
+    fsdp_vlm_reuse: bool = False
+    fsdp_prefetch_depth: Optional[int] = None
     fsdp_allgather_prefetch: bool = True
     fsdp_overlap_grad_reduce: bool = True
     max_in_flight_gb: float = 0.25
@@ -165,11 +170,16 @@ class CompileConfig:
     def __post_init__(self) -> None:
         """Validate values that the YAML resolver cannot express precisely."""
         self._validate_booleans()
+        if self.fsdp_vlm_reuse and not self.selects_graph_compiler():
+            raise ValueError("fsdp_vlm_reuse requires the joint-graph compiler")
         if self.dvm and not self.selects_graph_compiler():
             raise ValueError(
                 "compile.dvm requires the joint-graph compiler; set "
                 "compile.enabled and compile.use_joint_graph"
             )
+        depth = self.fsdp_prefetch_depth
+        if depth is not None and (type(depth) is not int or depth < 0):
+            raise ValueError("fsdp_prefetch_depth must be a non-negative integer or None")
         self._validate_max_in_flight_gb()
         self._validate_aclgraph()
         self._validate_mode_and_backend()
@@ -180,7 +190,7 @@ class CompileConfig:
         """Validate that every flag field is a real bool."""
         boolean_fields = (
             "enabled", "use_joint_graph", "fullgraph", "dynamic", "fsdp_allgather_prefetch",
-            "fsdp_overlap_grad_reduce",
+            "fsdp_overlap_grad_reduce", "fsdp_vlm_reuse",
             "dvm",
         )
         for name in boolean_fields:

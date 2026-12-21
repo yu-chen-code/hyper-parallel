@@ -493,6 +493,23 @@ def _prepare_packed_teacher_bank(cache: torch.Tensor, selected_count: int) -> to
     return torch.nn.functional.pad(CSA2CacheQuantizer.dequantize(cache).float(), (0, 0, 1, 1))
 
 
+@torch.library.custom_op("hyper_parallel::csa2_indexer_kl_grads", mutates_args=())
+def _symbolic_kl(
+    query: torch.Tensor, key: torch.Tensor, weight: torch.Tensor, teacher: torch.Tensor, bank: torch.Tensor,
+    indices: torch.Tensor, sinks: torch.Tensor, scale: float, coefficient: float, chunk: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Keep chunked teacher evaluation and saved gradients inside a single replayable op."""
+    return _SharedCompressedIndexerKLLoss.compute(
+        query, key, weight, teacher, bank, indices, sinks, scale, coefficient, chunk, None
+    )
+
+
+@_symbolic_kl.register_fake
+def _kl_shapes(query, key, weight, teacher, bank, indices, sinks, scale, coefficient, chunk):
+    return (query.new_empty((), dtype=torch.float32),
+            *(torch.empty_like(tensor, dtype=torch.float32) for tensor in (query, key, weight)))
+
+
 class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
     """Sparse KL with forward-computed Indexer gradients applied during backward."""
 
@@ -512,6 +529,28 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
             reduce_sum: Callable[[torch.Tensor], torch.Tensor] | None,
     ) -> torch.Tensor:
         """Compute sparse KL and save only the three Indexer gradients."""
+        if (isinstance(index_query.shape[1], torch.SymInt) and reduce_sum is None
+                and isinstance(compressed_key, torch.Tensor)):
+            values = _symbolic_kl(
+                index_query.detach(), index_key.detach(), merge_weight.detach(), attention_query,
+                compressed_key, topk_indices, sinks, attention_scale, loss_coeff, query_chunk_size,
+            )
+        else:
+            values = _SharedCompressedIndexerKLLoss.compute(
+                index_query, index_key, merge_weight, attention_query, compressed_key, topk_indices,
+                sinks, attention_scale, loss_coeff, query_chunk_size, reduce_sum,
+            )
+        ctx.save_for_backward(*values[1:])
+        return values[0]
+
+    @staticmethod
+    def compute(
+            index_query: torch.Tensor, index_key: torch.Tensor, merge_weight: torch.Tensor,
+            attention_query: torch.Tensor, compressed_key: torch.Tensor | CSA2CacheTensor,
+            topk_indices: torch.Tensor, sinks: torch.Tensor, attention_scale: float, loss_coeff: float,
+            query_chunk_size: int, reduce_sum: ReduceSum | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Accumulate the loss and three unscaled student gradients for the current input."""
         batch_size, sequence_length, _, _ = index_query.shape
         denominator = batch_size * sequence_length
         total_loss = index_query.new_zeros((), dtype=torch.float32)
@@ -607,8 +646,7 @@ class _SharedCompressedIndexerKLLoss(torch.autograd.Function):
                         (key_indices[batch_idx],), key_grad_rows[batch_idx], accumulate=True
                     )
 
-        ctx.save_for_backward(grad_index_query, grad_index_key, grad_merge_weight)
-        return total_loss
+        return total_loss, grad_index_query, grad_index_key, grad_merge_weight
 
     @staticmethod
     def backward(ctx: Any, grad_loss: torch.Tensor) -> tuple:

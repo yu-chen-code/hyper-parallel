@@ -23,7 +23,7 @@ import itertools
 import logging
 import weakref
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Protocol, Sequence, Tuple
 
 # Optimizer runtime is Torch-only; the legacy checker still flags core imports.
 import torch
@@ -149,6 +149,8 @@ class PipelineSwapRuntime:
         self._packed_enabled = bool(getattr(config, "packed_swap", True))
         self._host_buffers: Dict[Any, Any] = {}
         self._host_layout_signature = ()
+        self._staged_buffers: Dict[Any, torch.Tensor] = {}
+        self._staged_ready = None
         self._packed_batch_plans: List[_PackedBatchPlan] = []
         self._staging_arenas: List[Optional[_StagingArena]] = [None, None]
         self._packed_ready_events: Dict[int, Any] = {}
@@ -807,6 +809,7 @@ class PipelineSwapRuntime:
         if signature == self._host_layout_signature:
             return
 
+        self._discard_prefetch()
         self._prepare_packed_host_sources(packed_slots)
         slots_by_dtype: Dict[Any, List[SwapSlot]] = {}
         for slot in packed_slots:
@@ -857,6 +860,7 @@ class PipelineSwapRuntime:
         """
         if self._packed_batch_plans or self._packed_tail_event is not None:
             raise RuntimeError("Cannot reset optimizer parameters during a packed transfer.")
+        self._discard_prefetch()
         for arena in self._staging_arenas:
             if arena is not None:
                 arena.dtype_views.clear()
@@ -1150,12 +1154,56 @@ class PipelineSwapRuntime:
         swappable = (slot for slot in slots if slot.swappable)
         return next(swappable)
 
+    @contextlib.contextmanager
+    def prefetch_packed_state(self, device: torch.device) -> Iterator[None]:
+        """Prefetch previously initialized packed state for one non-pipelined joint graph step.
+
+        The trainer must join gradient reductions on the compute stream and
+        hold this scope through optimizer.step(), including skipped updates.
+        """
+        if not self._packed_enabled or not self._host_buffers or simulation.is_device_runtime_simulated():
+            yield
+            return
+        if self._packed_batch_plans or self._packed_tail_event is not None or self._staged_buffers:
+            raise RuntimeError("Packed state prefetch requires an idle runtime")
+        stream = self._get_copy_stream()
+        try:
+            with torch.no_grad(), self.stream_context(stream):
+                for dtype, host in self._host_buffers.items():
+                    self._staged_buffers[dtype] = host.to(device, non_blocking=True)
+                self._staged_ready = self.record_event(stream)
+            yield
+        finally:
+            self._discard_prefetch()
+
+    def _discard_prefetch(self) -> None:
+        if self._staged_buffers:
+            self._copy_stream.synchronize()
+            self._staged_buffers.clear()
+            self._staged_ready = None
+
+    def _bind_staged_plans(self, batches: Sequence[Sequence[UpdateUnit]]) -> None:
+        """Validate the active prefix before exposing any device views."""
+        plans = [self._build_packed_batch_plan(batch) for batch in batches]
+        cursor = dict.fromkeys(self._staged_buffers, 0)
+        for plan in plans:
+            for dtype, region in plan.regions.items():
+                if (dtype not in cursor or region.host_offset != cursor[dtype] or region.numel < 0
+                        or region.host_offset + region.numel > self._staged_buffers[dtype].numel()):
+                    raise RuntimeError("Invalid staged optimizer range")
+                cursor[dtype] += region.numel
+        self.wait_event(self._staged_ready, self.current_stream())
+        self._packed_batch_plans = plans
+
     def begin_packed_step(self, batches: Sequence[Sequence[UpdateUnit]]) -> None:
         """Build batch transfer plans and materialize two raw staging buffers.
 
         Args:
             batches: Update units grouped into packed pipeline batches.
         """
+        if self._staged_buffers:
+            self._bind_staged_plans(batches)
+            return
         first_slot = self._first_swappable_slot(batches)
         # FSDP may leave gradient reductions/reshards queued on auxiliary
         # streams.  A current-stream event cannot cover those streams, so the
@@ -1183,6 +1231,8 @@ class PipelineSwapRuntime:
 
     def enqueue_packed_prefetch(self, batch_index: int, staging_index: int) -> None:
         """Enqueue one packed H2D and record its ready event."""
+        if self._staged_buffers:
+            return
         copy_stream = self._get_copy_stream()
         with self.stream_context(copy_stream):
             self._copy_packed_to_device(batch_index, staging_index)
@@ -1192,6 +1242,8 @@ class PipelineSwapRuntime:
 
     def wait_packed_prefetch(self, batch_index: int, staging_index: int) -> None:
         """Order the compute stream after the batch's packed transfer chain."""
+        if self._staged_buffers:
+            return
         del staging_index
         ready_event = self._packed_ready_events.get(batch_index)
         if ready_event is None:
@@ -1200,6 +1252,13 @@ class PipelineSwapRuntime:
 
     def activate_packed_batch(self, batch_index: int, staging_index: int) -> None:
         """Bind each swap slot to its slice of one staging arena."""
+        if self._staged_buffers:
+            for dtype, region in self._packed_batch_plans[batch_index].regions.items():
+                for slot in region.slots:
+                    view = self._staged_buffers[dtype].narrow(0, slot.host_offset, slot.numel).view(slot.shape)
+                    self._bind_packed_slot(slot, view)
+                    slot.state, slot.event = "device", None
+            return
         batch_plan = self._packed_batch_plans[batch_index]
         arena = self._require_staging_arena(staging_index)
         for dtype, region in batch_plan.regions.items():
@@ -1231,6 +1290,8 @@ class PipelineSwapRuntime:
             staging_index: int,
     ) -> None:
         """Serialize current D2H and next same-parity H2D on the copy stream."""
+        if self._staged_buffers:
+            next_index = None
         copy_stream = self._get_copy_stream()
         compute_event = self._record_current_stream_event()
         with self.stream_context(copy_stream):
@@ -1251,6 +1312,8 @@ class PipelineSwapRuntime:
 
     def wait_packed_offload(self, batch_index: int) -> None:
         """Order the compute stream after a packed transfer chain."""
+        if self._staged_buffers:
+            return
         offload_event = self._packed_offload_events.get(batch_index)
         if offload_event is None:
             raise RuntimeError(f"Packed optimizer batch {batch_index} has no offload event.")
@@ -1258,6 +1321,8 @@ class PipelineSwapRuntime:
 
     def finish_packed_offload(self, batch_index: int) -> None:
         """Make persistent pinned views authoritative after D2H completion."""
+        if self._staged_buffers:
+            return
         batch_plan = self._packed_batch_plans[batch_index]
         for region in batch_plan.regions.values():
             for slot in region.slots:
@@ -1282,7 +1347,8 @@ class PipelineSwapRuntime:
         if active_slots:
             compute_stream = self.current_stream()
             synchronize = getattr(compute_stream, "synchronize", None)
-            if synchronize is not None:
+            if synchronize is not None and (not self._staged_buffers or any(
+                    slot.state == "device" for slot in active_slots.values())):
                 synchronize()
             for slot in active_slots.values():
                 if slot.state == "device":
@@ -1305,6 +1371,8 @@ class PipelineSwapRuntime:
         self._packed_ready_events = {}
         self._packed_offload_events = {}
         self._packed_tail_event = None
+        self._staged_buffers.clear()
+        self._staged_ready = None
 
     @staticmethod
     def _build_packed_batch_plan(batch: Sequence[UpdateUnit]) -> _PackedBatchPlan:
@@ -1368,10 +1436,11 @@ class PipelineSwapRuntime:
 
     def _copy_packed_to_host(self, batch_index: int, staging_index: int) -> None:
         batch_plan = self._packed_batch_plans[batch_index]
-        arena = self._require_staging_arena(staging_index)
+        buffers = self._staged_buffers or self._require_staging_arena(staging_index).dtype_views
         for dtype, region in batch_plan.regions.items():
             host_view = self._host_buffers[dtype].narrow(0, region.host_offset, region.numel)
-            host_view.copy_(arena.dtype_views[dtype].narrow(0, 0, region.numel), non_blocking=True)
+            offset = region.host_offset if self._staged_buffers else 0
+            host_view.copy_(buffers[dtype].narrow(0, offset, region.numel), non_blocking=True)
 
     def _require_staging_arena(self, staging_index: int) -> _StagingArena:
         arena = self._staging_arenas[staging_index]

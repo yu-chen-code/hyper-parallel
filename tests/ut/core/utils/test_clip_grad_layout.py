@@ -60,6 +60,36 @@ def _norm_collectives():
 class TestExplicitGradientLayouts(unittest.TestCase):
     """Clip the actual gradient objects with the same mesh-driven norm math."""
 
+    def test_graph_singleton_edp_keeps_two_sums(self):
+        """The same ranks can reduce separate expert and dense norm buckets."""
+        model = _model()
+        model.expert = nn.Parameter(torch.ones(1, 2))
+        model.expert.grad = torch.tensor([[5., 12.]])
+        dense = _mesh((1, 2), ("replicate", "fsdp_shard"))
+        expert = _mesh((1, 2), ("edp_shard", "ep"))
+        layouts = {
+            model.weight: GraphCompiler._build_parameter_layout(
+                model.weight, dense, None, sharded=True, unsharded_shape=(2, 2)),
+            model.expert: SimpleNamespace(mesh=expert, placements=(Replicate(), Shard(0))),
+        }
+        sums = []
+        with _norm_collectives() as reduce:
+            reduce.side_effect = lambda value, **kwargs: sums.append(value.item())
+            norm = clip_grad_norm_(model, 100., parameter_layouts=layouts)
+        self.assertEqual(sums, [25., 169.])
+        self.assertTrue(torch.equal(norm, torch.tensor(194.).sqrt()))
+
+    def test_zero_row_shard_does_not_contribute(self):
+        """Keep padding out of the sum without dropping the rank's collective."""
+        model = _model()
+        layout = GraphCompiler._build_parameter_layout(
+            model.weight, _mesh((2,), ("fsdp_shard",)), None, sharded=True, unsharded_shape=(1, 2))
+        with _norm_collectives() as reduce:
+            norm = clip_grad_norm_(model, 1., parameter_layouts={model.weight: layout},
+                                   valid_local_shapes={model.weight: (0, 2)})
+        self.assertEqual(float(norm), 0.)
+        reduce.assert_called_once()
+
     def test_single_process_without_mesh(self):
         """Preserve the ordinary local clipping entry point."""
         model = _model()

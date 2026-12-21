@@ -17,6 +17,7 @@
 import logging
 import math
 import operator
+import re
 from functools import partial
 from typing import Any
 
@@ -30,9 +31,10 @@ from ...pass_config import PassConfig, normalize_dp_mode
 from ..base import GraphPass
 from ..overlap.utils import is_view, rs_layout_preparation
 from .planner import (
-    Bucket, BucketPlan, Candidate, build_module_bucket_plans, graph_signature, plan_fsdp_buckets,
+    Bucket, BucketPlan, BucketPolicy, Candidate, build_module_bucket_plans, graph_signature, plan_fsdp_buckets,
     plan_unit_reduce_scatters, validate_group_plans,
 )
+from .vlm_reuse import coalesce_vision_weights, reuse_output_projection
 
 _LOG = logging.getLogger(__name__)
 _GATHERS = ("fsdp_all_gather", "fsdp_all_gather_backward")
@@ -302,6 +304,9 @@ class FsdpBucketingPass(GraphPass):
     def _module_bucket_plans(pass_config: PassConfig, optimize: bool, kwargs: dict):
         """Resolve the optional module bucket scopes from the live model."""
         modules = pass_config.fsdp_bucket_modules if optimize else None
+        if modules is None and optimize and pass_config.fsdp_vlm_reuse:
+            pattern = re.compile(r"model\.(?:vision\.blocks|layers)\.\d+|model\.(?:aligner|embed_tokens|norm)|lm_head")
+            modules = [name for name, _ in kwargs["model"].named_modules() if pattern.fullmatch(name)]
         if modules is None:
             return None
         return build_module_bucket_plans(kwargs["model"], module_bucket_plans=modules)
@@ -337,6 +342,10 @@ class FsdpBucketingPass(GraphPass):
         # Keep FSDP bucketing out of the PP graph: the planner skips (empty plan)
         # whenever pp_degree > 1 or the mode is not pure FSDP.
         plan_kwargs = {"pp_degree": pass_config.pp_degree or 1, "dp_mode": pass_config.dp_mode}
+        reuse = optimize and pass_config.fsdp_vlm_reuse and (pass_config.pp_degree or 1) == 1
+        if reuse:
+            coalesce_vision_weights(graph_module)
+            plan_kwargs["policy"] = BucketPolicy(cap_bytes=128 * 2**20)
         if optimize:
             plan = self._build_bucket_plan(graph_module, ranks, modules, plan_kwargs)
             _validate_groups(plan, groups)
@@ -347,4 +356,6 @@ class FsdpBucketingPass(GraphPass):
             plan = self._build_bucket_plan(graph_module, ranks, modules, plan_kwargs)
         _validate_groups(plan, groups)
         apply_rs_buckets(graph_module, plan)
+        if reuse:
+            reuse_output_projection(graph_module)
         return graph_module

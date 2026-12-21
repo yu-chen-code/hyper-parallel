@@ -29,6 +29,7 @@ import torch.distributed as dist
 
 from hyper_parallel.high_availability.group_registry import is_recovery_bootstrapping
 from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
+from hyper_parallel.core.optimizer import muon_exchange
 from hyper_parallel.core.optimizer.optimizer import AsyncReplicateBroadcaster, BaseDistributedOptimizer
 from hyper_parallel.core.optimizer.dtensor_compat import to_local_if_dtensor
 from hyper_parallel.core.optimizer.sharding_category import (
@@ -92,8 +93,9 @@ class _ShardBatch:
     last_in_assignment: bool
 
 
-_PackedShardUpdates = Dict[
-    Tuple[int, ...], Tuple[torch.Tensor, List[Tuple[torch.nn.Parameter, int, int]]]
+_PackedShardUpdates = Union[
+    Dict[Tuple[int, ...], Tuple[torch.Tensor, List[Tuple[torch.nn.Parameter, int, int]]]],
+    muon_exchange.Transfer,
 ]
 _AssignmentEntry = Tuple[int, HSDPGroupAssignment]
 _ShardPipelineKey = Tuple[torch.device, Tuple[dist.ProcessGroup, ...], Tuple[dist.ProcessGroup, ...]]
@@ -131,6 +133,8 @@ _MUON_ADVANCED_DEFAULTS: Dict[str, Any] = {
     "zero_rms_scale_mode": "zero",
     "apply_lr_in_update": False,
     "overlap_shard_comm": False,
+    "owner_exchange": False,
+    "rowwise_ns_min_numel": 0,
 }
 
 
@@ -148,6 +152,8 @@ class _MuonAdvancedOptions:
     zero_rms_scale_mode: str
     apply_lr_in_update: bool
     overlap_shard_comm: bool
+    owner_exchange: bool
+    rowwise_ns_min_numel: int
 
 
 def _resolve_muon_advanced_options(options: Dict[str, Any]) -> _MuonAdvancedOptions:
@@ -297,6 +303,8 @@ class Muon(BaseDistributedOptimizer):
             reshape_fn: Optional logical-matrix reshape function.
             ns_transform_fn: Optional Newton-Schulz input transformation.
             post_update_fn: Optional callback applied after a parameter update.
+            owner_exchange: Exchange even row shards with NS owners using all-to-all.
+            rowwise_ns_min_numel: Distribute tall BF16 products above this size. Zero disables it.
             overlap_shard_comm: Overlap Muon computation with shard all-gather
                 and update broadcast on a single CUDA or NPU shard axis.
                 Distribute independent local batches evenly across communication
@@ -357,6 +365,14 @@ class Muon(BaseDistributedOptimizer):
         self.ns_transform_fn = advanced.ns_transform_fn
         self.post_update_fn = advanced.post_update_fn
         self.overlap_shard_comm = advanced.overlap_shard_comm
+        if not isinstance(advanced.owner_exchange, bool):
+            raise TypeError("owner_exchange must be a bool")
+        if type(advanced.rowwise_ns_min_numel) is not int or advanced.rowwise_ns_min_numel < 0:
+            raise ValueError("rowwise_ns_min_numel must be a non-negative integer")
+        if advanced.rowwise_ns_min_numel and not advanced.owner_exchange:
+            raise ValueError("rowwise_ns_min_numel requires owner_exchange")
+        self.owner_exchange = advanced.owner_exchange
+        self.rowwise_ns_min_numel = advanced.rowwise_ns_min_numel
         self.reset_optimizer_parameters()
 
     def reset_optimizer_parameters(self) -> None:
@@ -986,6 +1002,11 @@ class Muon(BaseDistributedOptimizer):
             self._param_shard_metadata,
             fallback_dtype=fallback_dtype,
         )
+        if self.owner_exchange and self._supports_owner_exchange(params, hsdp_assign, shard_sizes):
+            minimum = self.rowwise_ns_min_numel if self.zeropower_fn is None and self.ns_transform_fn is None else 0
+            return muon_exchange.exchange_inputs(
+                params, local_inputs, param_compute_coord, shard_pgs[0], minimum, overlap_work
+            )
         param_shard_metadata = [self._param_shard_metadata.get(p) for p in params]
         gathered_list = fused_allgather_dtensor_params(
             local_inputs, shard_pgs, hsdp_assign.layout_spec,
@@ -998,6 +1019,46 @@ class Muon(BaseDistributedOptimizer):
         return {p: full_input for p, full_input in zip(params, gathered_list)
                 if full_input is not None}, param_compute_coord
 
+    def _supports_owner_exchange(self, params, assignment, sizes) -> bool:
+        """Only an ordinary dim-0 split has rank-major contiguous rows in both directions."""
+        axes = assignment.layout_spec.shard_axes
+        return bool(params and len(sizes) == 1 and sizes[0] > 1 and len(axes) == 1 and axes[0][1] == 0
+                    and not assignment.is_replicated and self.post_update_fn is None
+                    and all(p.ndim >= 2 and p.shape[0] % sizes[0] == 0 for p in params))
+
+    def _compute_shared_rows(self, inputs, group, shard_size):
+        """Interleave owner-only batches with independent tall-matrix row exchanges."""
+        rank = dist.get_rank(inputs.pg)
+        coefficients = _resolve_ns_coefficients(group["ns_steps"], group["ns_variant"], group["ns_coefficients"])
+        updates = {}
+        local_batches = iter(
+            batch for members in self._group_by_shape(list(inputs)).values()
+            for batch in self._split_into_memory_safe_batches(members, shard_size=shard_size)
+        )
+
+        def compute_next():
+            batch = next(local_batches, None)
+            if batch is not None:
+                updates.update(self._compute_batched_ns_updates(batch, inputs, group))
+
+        for param, weight in inputs.shared.items():
+            _, views = self._reshape_ns_input(param, weight)
+            if len(views) != 1 or views[0] is not weight:
+                raise ValueError("Row-parallel Muon requires an untransformed matrix")
+            delta = muon_exchange.row_ns(
+                weight, coefficients, group["ns_epsilon"], rank, shard_size,
+                lambda value: muon_exchange.gather(value, inputs.pg, compute_next),
+            )
+            scale = compute_muon_slice_scale(
+                delta, group["matched_adamw_rms"], zero_rms_scale_mode=group["zero_rms_scale_mode"]
+            )
+            if group["apply_lr_in_update"]:
+                scale *= -group["lr"]
+            updates[param] = delta.chunk(shard_size)[rank].contiguous().mul_(scale).to(torch.bfloat16)
+        for batch in local_batches:
+            updates.update(self._compute_batched_ns_updates(batch, inputs, group))
+        return updates
+
     def _compute_shard_updates(
             self,
             gathered_inputs: Dict[torch.nn.Parameter, torch.Tensor],
@@ -1005,6 +1066,8 @@ class Muon(BaseDistributedOptimizer):
             shard_size: int,
     ) -> Dict[torch.nn.Parameter, torch.Tensor]:
         """Use the same NS shape groups for serial and overlapping shard batches."""
+        if isinstance(gathered_inputs, muon_exchange.OwnerInputs) and gathered_inputs.shared:
+            return self._compute_shared_rows(gathered_inputs, group, shard_size)
         my_updates: Dict[torch.nn.Parameter, torch.Tensor] = {}
         for params in self._group_by_shape(list(gathered_inputs)).values():
             for batch in self._split_into_memory_safe_batches(params, shard_size=shard_size):
@@ -1454,6 +1517,11 @@ class Muon(BaseDistributedOptimizer):
             buffer_cache: Optional[Dict] = None,
     ) -> _PackedShardUpdates:
         """Pack BF16 updates into one aligned buffer per compute owner."""
+        if isinstance(param_compute_coord, muon_exchange.Owners):
+            owners = param_compute_coord
+            send = muon_exchange.pack_owner(owners, local_coords[0], my_updates, device)
+            return muon_exchange.Transfer(owners, send, send.new_empty(sum(owners.sizes)),
+                                          {p: my_updates[p] for p in owners.shared})
         coord_groups: Dict[Tuple[int, ...], List[torch.nn.Parameter]] = defaultdict(list)
         for p in params:
             coord_groups[param_compute_coord[p]].append(p)
@@ -1499,23 +1567,30 @@ class Muon(BaseDistributedOptimizer):
         weight_decay = group["weight_decay"]
         all_local_params: List[torch.Tensor] = []
         all_update_shards: List[torch.Tensor] = []
-        for pack_buffer, param_offsets in packed.values():
-            for p, offset, actual_numel in param_offsets:
-                full_update = pack_buffer[offset:offset + actual_numel].view(tuple(p.shape))
-                update_to_apply = chunk_update_by_layout(
-                    full_update,
-                    p,
-                    hsdp_assign.layout_spec,
-                    self._param_shard_metadata.get(p),
-                )
+        if isinstance(packed, muon_exchange.Transfer):
+            received = muon_exchange.local_updates(packed.owners, packed.outputs)
+            for param, values in chain(received, packed.local.items()):
+                target = to_local_if_dtensor(param.data)
+                all_local_params.append(target)
+                all_update_shards.append(values.to(target.device).view(target.shape))
+        else:
+            for pack_buffer, param_offsets in packed.values():
+                for p, offset, actual_numel in param_offsets:
+                    full_update = pack_buffer[offset:offset + actual_numel].view(tuple(p.shape))
+                    update_to_apply = chunk_update_by_layout(
+                        full_update,
+                        p,
+                        hsdp_assign.layout_spec,
+                        self._param_shard_metadata.get(p),
+                    )
 
-                local_param = to_local_if_dtensor(p.data)
-                all_local_params.append(local_param)
-                if update_to_apply.device != local_param.device:
-                    # CPU offload: updates were broadcast on the accelerator
-                    # while the parameter local lives on host.
-                    update_to_apply = update_to_apply.to(local_param.device)
-                all_update_shards.append(update_to_apply.view(local_param.shape))
+                    local_param = to_local_if_dtensor(p.data)
+                    all_local_params.append(local_param)
+                    if update_to_apply.device != local_param.device:
+                        # CPU offload: updates were broadcast on the accelerator
+                        # while the parameter local lives on host.
+                        update_to_apply = update_to_apply.to(local_param.device)
+                    all_update_shards.append(update_to_apply.view(local_param.shape))
 
         if not all_local_params:
             return
@@ -1604,6 +1679,8 @@ class Muon(BaseDistributedOptimizer):
             downstream_coords: Tuple[int, ...],
     ) -> List[dist.Work]:
         """Submit the buffers whose source is present on this relay axis."""
+        if isinstance(packed, muon_exchange.Transfer):
+            return muon_exchange.launch_return(packed, pg)
         works = []
         for coord, (tensor, _) in packed.items():
             if coord[dim_idx + 1:] != downstream_coords:

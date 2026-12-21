@@ -46,7 +46,8 @@ class DeepseekV41MegaMoeExperts(nn.Module):
     def __init__(self, *, module: nn.Module, module_fqn: str = "",
                  context: Mapping[str, Any] | None = None,
                  dispatch_mode: str = "push", initial_capacity_factor: float | None = None,
-                 capacity_growth_factor: float | None = None, initializer_range: float = 0.02) -> None:
+                 capacity_growth_factor: float | None = None, initializer_range: float = 0.02,
+                 apply_probs_before_fc2: bool = False) -> None:
         """Convert a full HF holder before EP partitioning and FSDP construction.
 
         Args:
@@ -59,6 +60,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
             capacity_growth_factor: Growth multiplier for source tokens and the push receive reservation.
                 None selects 1.25. Both capacity factors must be finite numbers at least 1.0, excluding bool.
             initializer_range: Standard deviation used for meta-model random initialization.
+            apply_probs_before_fc2: Use the graph kernel's BF16 probability placement in eager push mode.
         """
         super().__init__()
         del module_fqn
@@ -73,6 +75,11 @@ class DeepseekV41MegaMoeExperts(nn.Module):
         self._graph_compiler = bool(context.get("graph_compiler", False))
         if self._graph_compiler and dispatch_mode != "push":
             raise ValueError("MegaMoe with GraphCompiler requires BF16 push dispatch")
+        if not isinstance(apply_probs_before_fc2, bool):
+            raise TypeError("apply_probs_before_fc2 must be a bool")
+        if apply_probs_before_fc2 and dispatch_mode != "push":
+            raise ValueError("apply_probs_before_fc2 requires BF16 push dispatch")
+        self.apply_probs_before_fc2 = apply_probs_before_fc2
         self.dispatch_mode = dispatch_mode
         self.initial_capacity_factor = initial_capacity_factor
         self.capacity_growth_factor = capacity_growth_factor
@@ -122,6 +129,7 @@ class DeepseekV41MegaMoeExperts(nn.Module):
                 raise RuntimeError(
                     "MegaMoe with GraphCompiler requires MegaMoeExperts.forward_fx (available in HyperMulticore 0.5.0)"
                 )
+        if self._graph_compiler or self.apply_probs_before_fc2:
             from hyper_multicore import MegaMoeNumericsOptions  # pylint: disable=C0415
 
             expert_options["numerics_options"] = MegaMoeNumericsOptions(apply_probs_before_fc2=True)

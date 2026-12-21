@@ -39,7 +39,9 @@ from hyper_parallel.data.batching.runtime_input import (
     RuntimeInputAdapter,
     RuntimeInputContext,
 )
-from hyper_parallel.models.deepseek_v41.adapter.data.image_layout import IMAGE_FIELDS, build_image_layout
+from hyper_parallel.models.deepseek_v41.adapter.data.image_layout import (
+    IMAGE_FIELDS, DynamicImageLayout, build_image_layout,
+)
 
 
 class DeepseekV41Runtime(RuntimeInputAdapter):
@@ -53,6 +55,7 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
             include_position_ids: bool = True,
             include_image_sequence_start: bool = True,
             compress_ratios: "list[int] | None" = None,
+            dynamic_image_width: int | None = None,
     ) -> None:
         """Configure fields already supplied by the selected batch runtime.
 
@@ -61,12 +64,16 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
                 require this; ``TextParallelBatch`` already owns them.
             include_image_sequence_start: Build the local decoder image insertion
                 offset. Text-only batches do not need this field.
+            dynamic_image_width: Fixed patch width for an aligned single image of variable height.
             compress_ratios: Every active model compression ratio (for example
                 ``[1, 2]``). The graph boundary prepares per-ratio compressed-key
                 metadata and validates document alignment from this list; eager
                 never reads it. The set must cover every nonzero
                 ``v41_compress_ratios`` entry of the model configuration.
         """
+        if dynamic_image_width is not None and (type(dynamic_image_width) is not int or dynamic_image_width <= 0):
+            raise ValueError("dynamic_image_width must be a positive patch count")
+        self.dynamic_image_width = dynamic_image_width
         self.include_position_ids = include_position_ids
         self.include_image_sequence_start = include_image_sequence_start
         for ratio in compress_ratios or ():
@@ -116,6 +123,8 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
         Capture and replay need the same input tree, so these leaves are
         supplied even when the first batch has only aligned documents.
         """
+        if self.dynamic_image_width is not None and (not dynamic or dynamic_arg_dims is not None):
+            raise ValueError("dynamic_image_width requires dynamic=true and dynamic_arg_dims=null")
         automatic = self._indexed_graph_block_ratios(model, batch_runtime) if dynamic else set()
         ratios = {ratio for ratio in self.compress_ratios if ratio > 1}
         if dynamic_arg_dims is None:
@@ -171,6 +180,10 @@ class DeepseekV41Runtime(RuntimeInputAdapter):
         if inputs.get("pixel_values") is not None:
             if inputs.get("image_layout") is None:
                 raise ValueError("Graph images require a complete decoder sequence and prepared image layout")
+            if self.dynamic_image_width is not None:
+                inputs["image_layout"] = DynamicImageLayout.from_image(
+                    inputs["image_layout"], inputs["pixel_values"], self.dynamic_image_width
+                )
             for key in IMAGE_FIELDS:
                 inputs.pop(key, None)
         source = inputs["packed_seq_params"]

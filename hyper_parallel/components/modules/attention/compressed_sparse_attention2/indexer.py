@@ -545,46 +545,94 @@ class CSA2Indexer(nn.Module):
             causal_upper: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Select the requested implementation without changing candidate policies."""
-        if self.is_candidate_source:
-            topk_indices, candidate_blocks = compressed_causal_topk_and_candidates(
-                query,
-                key,
-                merge_weight,
-                compress_ratio=self.compress_ratio,
-                sparse_count=self.index_topk,
-                topk_blocks=self.candidate_topk_blocks,
-                block_size=self.candidate_block_size,
-                query_offset=query_offset,
-                query_chunk_size=self.query_chunk_size,
-                reduce_sum=reduce_sum,
-                minimum_key_indices=minimum_key_indices,
-                causal_upper=causal_upper,
+        options = (self.is_candidate_source, self.uses_candidates, self.compress_ratio, self.index_topk,
+                   self.candidate_topk_blocks, self.candidate_block_size, self.query_chunk_size)
+        if (isinstance(query.shape[1], torch.SymInt) and not query_offset and reduce_sum is None
+                and query_segments is None):
+            selected, blocks = _symbolic_selection(
+                query.detach(), key.detach(), merge_weight.detach(), candidate_blocks,
+                minimum_key_indices, causal_upper, *options,
             )
-        elif self.uses_candidates:
-            if candidate_blocks is None:
-                raise RuntimeError("a hierarchical Reindex layer requires candidate block ids")
-            topk_indices = compressed_candidate_topk(
-                query,
-                key,
-                merge_weight,
-                candidate_blocks,
-                compress_ratio=self.compress_ratio,
-                sparse_count=self.index_topk,
-                block_size=self.candidate_block_size,
-                query_offset=query_offset,
-                query_chunk_size=self.query_chunk_size,
-                reduce_sum=reduce_sum,
-                minimum_key_indices=minimum_key_indices,
-                causal_upper=causal_upper,
-            )
-        else:
-            candidate_blocks = None
-            layout = DsaQueryLayout(
-                compress_ratio=self.compress_ratio, query_offset=query_offset, segments=query_segments,
-                minimum_key_indices=minimum_key_indices, causal_upper=causal_upper,
-            )
-            topk_indices = dsa_indexer(
-                query, key, merge_weight, layout=layout, sparse_count=self.index_topk,
-                query_chunk_size=self.query_chunk_size, reduce_sum=reduce_sum,
-            )
-        return topk_indices, candidate_blocks
+            return selected, blocks if self.is_candidate_source else candidate_blocks if self.uses_candidates else None
+        return _select_compressed(query, key, merge_weight, candidate_blocks, minimum_key_indices, causal_upper,
+                                  *options, query_offset, reduce_sum, query_segments)
+
+
+def _select_compressed(
+    query, key, merge_weight, candidate_blocks, minimum_key_indices, causal_upper,
+    is_candidate_source, uses_candidates, compress_ratio, index_topk,
+    candidate_topk_blocks, candidate_block_size, query_chunk_size,
+    query_offset=0, reduce_sum=None, query_segments=None,
+):
+    """Dispatch both concrete calls and symbolic replay to the same kernels."""
+    if is_candidate_source:
+        topk_indices, candidate_blocks = compressed_causal_topk_and_candidates(
+            query,
+            key,
+            merge_weight,
+            compress_ratio=compress_ratio,
+            sparse_count=index_topk,
+            topk_blocks=candidate_topk_blocks,
+            block_size=candidate_block_size,
+            query_offset=query_offset,
+            query_chunk_size=query_chunk_size,
+            reduce_sum=reduce_sum,
+            minimum_key_indices=minimum_key_indices,
+            causal_upper=causal_upper,
+        )
+    elif uses_candidates:
+        if candidate_blocks is None:
+            raise RuntimeError("a hierarchical Reindex layer requires candidate block ids")
+        topk_indices = compressed_candidate_topk(
+            query,
+            key,
+            merge_weight,
+            candidate_blocks,
+            compress_ratio=compress_ratio,
+            sparse_count=index_topk,
+            block_size=candidate_block_size,
+            query_offset=query_offset,
+            query_chunk_size=query_chunk_size,
+            reduce_sum=reduce_sum,
+            minimum_key_indices=minimum_key_indices,
+            causal_upper=causal_upper,
+        )
+    else:
+        candidate_blocks = None
+        layout = DsaQueryLayout(
+            compress_ratio=compress_ratio, query_offset=query_offset, segments=query_segments,
+            minimum_key_indices=minimum_key_indices, causal_upper=causal_upper,
+        )
+        topk_indices = dsa_indexer(
+            query, key, merge_weight, layout=layout, sparse_count=index_topk,
+            query_chunk_size=query_chunk_size, reduce_sum=reduce_sum,
+        )
+    return topk_indices, candidate_blocks
+
+
+@torch.library.custom_op("hyper_parallel::csa2_select_indices", mutates_args=())
+def _symbolic_selection(
+    query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor, candidates: torch.Tensor | None,
+    minimum: torch.Tensor | None, upper: torch.Tensor | None, source: bool, uses_candidates: bool,
+    ratio: int, topk: int, block_count: int, block_size: int, chunk_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Execute chunk loops with the current length instead of unrolling them at trace time."""
+    indices, blocks = _select_compressed(
+        query, key, weights, candidates, minimum, upper, source, uses_candidates, ratio,
+        topk, block_count, block_size, chunk_size,
+    )
+    # A consumer reuses the caller's candidates outside the op. Custom op
+    # results must not alias inputs or each other, including empty outputs.
+    if not source or blocks is indices:
+        blocks = torch.empty_like(indices) if source else query.new_empty((0,), dtype=torch.int32)
+    return indices, blocks
+
+
+@_symbolic_selection.register_fake
+def _selection_shapes(query, key, weights, candidates, minimum, upper, source, uses_candidates,
+                      ratio, topk, block_count, block_size, chunk_size):
+    width = candidates.shape[-1] * block_size if uses_candidates else key.shape[1]
+    chosen = query.new_empty((*query.shape[:2], torch.sym_min(width, topk)), dtype=torch.int32)
+    count = torch.sym_min((width + block_size - 1) // block_size, block_count) if source else 0
+    shape = (*query.shape[:2], count) if source else (0,)
+    return chosen, query.new_empty(shape, dtype=torch.int32)

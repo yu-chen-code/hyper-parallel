@@ -303,7 +303,8 @@ def overlap_param_gather(graph_module: fx.GraphModule, pass_config: PassConfig) 
     """
     if not pass_config.fsdp_allgather_prefetch:
         return graph_module
-    depths = (fsdp_forward_prefetch_depth, fsdp_backward_prefetch_depth)
+    depth = getattr(pass_config, "fsdp_prefetch_depth", None)
+    depths = (fsdp_forward_prefetch_depth, fsdp_backward_prefetch_depth) if depth is None else (depth, depth)
     for phase, depth in zip(("forward", "backward"), depths):
         if not isinstance(depth, int) or isinstance(depth, bool) or depth < 0:
             raise ValueError(f"fsdp_{phase}_prefetch_depth must be a non-negative integer")

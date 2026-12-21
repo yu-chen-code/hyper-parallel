@@ -370,6 +370,8 @@ class PassConfig:
     fsdp_bucket_modules: Optional[
         list[str | list[str]] | tuple[tuple[str, ...], ...]
     ] = None
+    fsdp_vlm_reuse: bool = False
+    fsdp_prefetch_depth: Optional[int] = None
     fsdp_allgather_prefetch: bool = True
     fsdp_overlap_grad_reduce: bool = True
     max_in_flight_gb: float = 0.25
@@ -739,12 +741,16 @@ class PassConfig:
         """Validate boolean flags and the overlap memory budget."""
         for name in (
             "fsdp_bucketing",
+            "fsdp_vlm_reuse",
             "fsdp_allgather_prefetch",
             "fsdp_overlap_grad_reduce",
         ):
             value = getattr(self, name)
             if not isinstance(value, bool):
                 raise ValueError(f"{name} must be a bool")
+        depth = self.fsdp_prefetch_depth
+        if depth is not None and (type(depth) is not int or depth < 0):
+            raise ValueError("fsdp_prefetch_depth must be a non-negative integer or None")
         if self.fsdp_bucket_modules is not None and not isinstance(
             self.fsdp_bucket_modules, (list, tuple)
         ):
@@ -1427,6 +1433,9 @@ def build_pass_config_from_trainer_config(
         fsdp_reshard_after_forward=getattr(
             config.fsdp_config, "reshard_after_forward", True
         ),
+        fsdp_bucketing=getattr(compile_config, "fsdp_vlm_reuse", False),
+        fsdp_vlm_reuse=getattr(compile_config, "fsdp_vlm_reuse", False),
+        fsdp_prefetch_depth=getattr(compile_config, "fsdp_prefetch_depth", None),
         fsdp_allgather_prefetch=getattr(
             compile_config, "fsdp_allgather_prefetch", True
         ),

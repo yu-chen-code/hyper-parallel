@@ -44,6 +44,43 @@ _pytree.register_pytree_node(
 )
 
 
+@dataclass(frozen=True)
+class DynamicImageLayout:
+    """One aligned image with a stable patch width and a live position tensor."""
+
+    width: int
+    ratio: int
+    positions: torch.Tensor
+
+    @classmethod
+    def from_image(cls, layout: ImageLayout, pixels: torch.Tensor, width: int) -> "DynamicImageLayout":
+        """Check real geometry outside capture, before dropping the changing height."""
+        if len(layout.grids) != 1:
+            raise ValueError("A dynamic image grid requires exactly one image")
+        height, actual_width, rows, cols = layout.grids[0]
+        if min(height, actual_width, rows, cols) < 1 or width != actual_width:
+            raise ValueError("Unexpected dynamic image width or invalid grid")
+        ratio = width // cols
+        if height != rows * ratio or width != cols * ratio or height * width != pixels.shape[0]:
+            raise ValueError("Dynamic image patches must exactly cover aligned merge blocks")
+        if layout.positions.numel() != rows * (cols + 1) + 2:
+            raise ValueError("Dynamic image destination span does not match its grid")
+        return cls(width, ratio, layout.positions)
+
+    def resolve(self, pixels: torch.Tensor) -> ImageLayout:
+        """Derive the height from a symbolic tensor dimension on every replay."""
+        height = pixels.shape[0] // self.width
+        grid = (height, self.width, height // self.ratio, self.width // self.ratio)
+        return ImageLayout((grid,), self.positions)
+
+
+_pytree.register_pytree_node(
+    DynamicImageLayout,
+    lambda layout: ([layout.positions], (layout.width, layout.ratio)),
+    lambda values, context: DynamicImageLayout(*context, *values),
+)
+
+
 def image_geometry(
         pixels: torch.Tensor, offsets: torch.Tensor, vit: torch.Tensor, llm: torch.Tensor,
         rows: torch.Tensor, starts: torch.Tensor,

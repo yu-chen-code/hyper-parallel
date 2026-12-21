@@ -208,6 +208,7 @@ class GraphCompiler:
         self._parameter_shapes = {}
         self._parameter_layouts = None
         self._optimizer_layout_source = None
+        self._valid_local_shapes = None
         self._optimizer_parameter_layouts = None
         self._layout_signature = None
         self._source_parameter_layouts = None
@@ -307,9 +308,18 @@ class GraphCompiler:
                 layout = copy(layout)
                 layout.set_tensor_meta(tuple(shape), make_contiguous_strides_for(shape), parameter.dtype)
             result[parameter] = (layout, local_shape)
+        self._valid_local_shapes = {p: tuple(shape) for p, (_, shape) in result.items()
+                                    if tuple(p.shape) != tuple(shape)}
         self._optimizer_layout_source = layouts
         self._optimizer_parameter_layouts = result
         return result
+
+    @property
+    def valid_local_shapes(self) -> Optional[dict]:
+        """Return logical row extents only for padded local parameters of the current graph."""
+        if self.optimizer_parameter_layouts is None:
+            return None
+        return self._valid_local_shapes
 
     @property
     def source_parameter_layouts(self) -> Optional[dict]:

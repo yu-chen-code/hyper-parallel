@@ -50,6 +50,8 @@ class OptimizerSwapConfig:
         min_numel: State tensors smaller than this element count stay on device.
         state_keys: Logical optimizer state keys to swap. ``None`` uses the
             matching optimizer adapter's defaults.
+        prefetch_packed: Stage packed state on separate streams after joint VLM graph submission.
+            Requires additional memory for a full device copy of the active optimizer state.
         packed_swap: Whether the backend packs swapped state into two reusable
             staging buffers. ``None`` keeps the backend default (enabled on
             PyTorch, and for MindFormers AdamW on MindSpore).
@@ -60,9 +62,12 @@ class OptimizerSwapConfig:
     min_numel: int = 1024
     state_keys: Optional[List[str]] = None
     packed_swap: Optional[bool] = None
+    prefetch_packed: bool = False
 
     def __post_init__(self) -> None:
         """Reject a pipeline width or state key set the swap runtime cannot use."""
+        if self.prefetch_packed and (not self.enabled or self.packed_swap is False):
+            raise ValueError("prefetch_packed requires enabled packed optimizer swap")
         if self.swap_times < 1:
             raise ValueError(
                 f"optimizer.swap.swap_times must be at least 1, got {self.swap_times}"

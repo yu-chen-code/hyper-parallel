@@ -1,0 +1,186 @@
+# Single-node BF16 multimodal training with scripts/train_vl.py.
+# Each packed sequence contains one complete image with 39 ViT patch columns.
+# See README.md for the input format and required model metadata.
+accelerator:
+  cp_size: 1
+  ep_size: 8
+  loss_parallel: false
+  pp_size: 1
+  sequence_parallel: false
+  tp_size: 1
+  vp_size: 1
+activation_checkpoint:
+  mode: full
+checkpoint:
+  checkpoint_dir: ./output/dsv41_graph/vlm/checkpoint
+  is_async: false
+  restore_dataloader_state: true
+  restore_from: null
+  restore_optimizer: true
+  restore_train_state: true
+  save_ckpt: false
+  save_epochs: 1
+  save_extra_state_per_rank: true
+  save_optimizer: true
+  save_steps: 10
+  save_train_state: true
+compile:
+  dynamic: true
+  dynamic_arg_dims: null
+  enabled: true
+  fsdp_allgather_prefetch: true
+  fsdp_overlap_grad_reduce: true
+  max_in_flight_gb: 1.5
+  use_joint_graph: true
+  fsdp_vlm_reuse: true
+  fsdp_prefetch_depth: 8
+dataloader:
+  _target_: hyper_parallel.data.batching.OmniPackingLoader
+  collate_fn:
+    _target_: hyper_parallel.data.batching.build_omni_collate_fn
+  get_batch:
+    _target_: hyper_parallel.data.batching.OmniParallelBatch
+    runtime_input_adapter:
+      _target_: hyper_parallel.models.deepseek_v41.adapter.data.runtime.DeepseekV41Runtime
+      compress_ratios:
+      - 2
+      dynamic_image_width: 39
+  min_buffered_samples: 20
+  sampler_type: single
+  use_background_prefetcher: true
+dataset:
+  _target_: hyper_parallel.data.omni.build_dataset.build_online_omni_mapping_dataset
+  data_config:
+    max_seq_len: 4096
+  data_path: ./output/dsv41_graph/vlm_assets/captions.jsonl
+  data_transform:
+    _target_: hyper_parallel.models.deepseek_v41.adapter.data.transform_fn.build_deepseek_v41_omni_transform
+    sample_alignment_size: 2
+    sample_format: image_caption
+  model_assets:
+    _target_: hyper_parallel.models.deepseek_v41.adapter.data.processor.build_deepseek_v41_processor
+    config_path: ./output/dsv41_graph/vlm_assets
+  training_mode: pretrain
+fsdp_config:
+  dp_shard_size: 8
+  edp_shard_size: 1
+  vdp_shard_size: 1
+loss_fn: null
+lr_scheduler:
+  _target_: hyper_parallel.components.optim.lr_scheduler.MultiLRScheduler
+  lr_config:
+    lr: 0.0001
+    lr_warmup_steps: 0
+  lr_decay_style: constant
+memory:
+  dump_ranks:
+  - 0
+  enable: false
+  end_step: 1
+  save_path: ./output/dsv41_graph/vlm/memory
+  stacks: all
+  start_step: 0
+mixed_precision:
+  enabled: false
+model:
+  _target_: hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model.build_cropped_deepseek_v41
+  config_path: ./output/dsv41_graph/vlm_assets
+  enable_candidate_pool: true
+  enable_vision: true
+  engram_assets_path: ./output/dsv41_graph/vlm_assets/engram-b4096.json
+  engram_storage_backend: device
+  exercise_post_training_indexer: false
+  indexer_loss_coeff: 0.001
+  load_base_model: false
+  moe_aux_loss_coeff: 0.0001
+  moe_router_bias_update_rate: 0.001
+  num_hidden_layers: 4
+  num_routed_experts: 8
+  text_parameter_divisor: 1
+  torch_dtype: bfloat16
+  validate_placement: false
+  vision_num_hidden_layers: 32
+  vision_parameter_divisor: 1
+model_init_dtype: bfloat16
+monitor:
+  datasets:
+    log_level: warn
+ops:
+  deepseek_sparse_attention: native
+  dsa_indexer: native
+  dsa_indexer_kl: native
+optimizer:
+  _target_: hyper_parallel.components.optim.builders.Muon
+  adamw_config:
+    adamw_lr: 0.0001
+    adamw_weight_decay: 0.0
+  fp32_main_params: false
+  muon_config:
+    muon_lr: 0.0001
+    muon_momentum: 0.95
+    muon_nesterov: true
+    muon_ns_steps: 5
+    muon_ns_variant: asym5
+    muon_overlap_shard_comm: true
+    muon_weight_decay: 0.0
+    muon_owner_exchange: true
+    muon_rowwise_ns_min_numel: 157286400
+  swap:
+    enabled: true
+    prefetch_packed: true
+plan_overrides:
+- match:
+  - model.layers.*.attn_hc
+  - model.layers.*.ffn_hc
+  replace:
+    implementation:
+      _target_: hyper_parallel.components.modules.PipelinedMhc
+    kind: module
+- match: model.layers.*.engram
+  replace:
+    implementation:
+      _target_: hyper_parallel.components.modules.Engram
+    kind: module
+- match: model.layers.*.mlp.forward
+  replace:
+    implementation:
+      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_megamoe_compute_fn
+    kind: method
+  when: ep
+- match: model.layers.*.mlp.experts
+  replace:
+    implementation:
+      _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe.DeepseekV41MegaMoeExperts
+      dispatch_mode: push
+      apply_probs_before_fc2: true
+    kind: module
+- match: model
+  params:
+    image_end:
+      tp: replicate
+    image_newline:
+      tp: replicate
+    image_start:
+      tp: replicate
+profiler:
+  enable: false
+  memory: false
+  output_path: ./output/dsv41_graph/vlm/profiler
+  rank_ids:
+  - 0
+  start_step: 3
+  stop_step: 4
+  with_stack: false
+training:
+  backend: hccl
+  enable_full_determinism: true
+  epochs: 1
+  eval_iters: 0
+  global_batch_size: 8
+  init_device: meta
+  logging_steps: 1
+  loss_aggregation: token_weighted
+  max_grad_norm: 1.0
+  max_steps: 12
+  micro_batch_size: 1
+  seed: 42

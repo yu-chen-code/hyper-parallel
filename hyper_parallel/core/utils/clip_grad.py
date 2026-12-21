@@ -697,6 +697,15 @@ def _reduction_signature(grad_groups, mesh_cache):
             sig = tuple(
                 tuple(dist.get_process_group_ranks(group)) for group in groups
             )
+            # A graph has no physical shard on singleton EDP. Eager still
+            # reduces expert gradients as a separate FP32 sum before adding
+            # them to the dense norm. Preserve that boundary without a no-op
+            # collective, even when EP and dense FSDP have the same ranks.
+            axes = getattr(mesh, "mesh_dim_names", None) or ()
+            if "edp_shard" in axes and "ep" in axes and axes.index("ep") in shard_dims:
+                edp = axes.index("edp_shard")
+                if edp not in shard_dims and mesh.size(edp) == 1:
+                    sig = ((), *sig)
         else:
             groups = []
             sig = ()
@@ -1087,6 +1096,7 @@ def clip_grad_norm_(
     *,
     parameter_layouts: Optional[Mapping[torch.nn.Parameter, "Layout"]] = None,
     pp_group: Optional[Any] = None,
+    valid_local_shapes: Optional[Mapping[torch.nn.Parameter, Tuple[int, ...]]] = None,
 ) -> torch.Tensor:
     """Compute and clip gradient norm for distributed models.
 
@@ -1122,6 +1132,7 @@ def clip_grad_norm_(
             implementation for devices that support it and silently
             fall back to the per-tensor implementation for others.
             Default ``None``.
+        valid_local_shapes: Logical local gradient extents before graph FSDP row padding.
         parameter_layouts: Optional parameter-identity mapping to final HyperParallel
             Layouts for local tensors. DTensor gradient/parameter layouts take
             precedence and must agree with explicit metadata. Local trainable
@@ -1150,6 +1161,16 @@ def clip_grad_norm_(
     # -- Norm + clip (all ranks participate) --------------------------------
     # _compute_local_norm returns identity elements for empty groups,
     # so the subsequent all-reduce is safe and semantically neutral.
+    if valid_local_shapes and 0 < norm_type < math.inf:
+        # Clip the original buffers, but exclude physical padding from the
+        # vector norm. Even a padded all-zero row changes some reduction trees.
+        active = (param for param in params if _get_local_grad(param) is not None)
+        for index, (param, grad) in enumerate(zip(active, norm_grads, strict=True)):
+            shape = valid_local_shapes.get(param)
+            if shape is not None and tuple(grad.shape) != shape:
+                if not shape or shape[1:] != tuple(grad.shape[1:]) or not 0 <= shape[0] <= grad.size(0):
+                    raise ValueError("Expected a valid dim-0 graph shard extent")
+                norm_grads[index] = grad.narrow(0, 0, shape[0])
     total_norm = _get_total_norm(
         grad_groups, norm_type, mesh_cache, device,
         norm_grads, key_per_grad,

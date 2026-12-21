@@ -13,11 +13,52 @@
 # limitations under the License.
 """Loss token counting for trainer-side aggregation."""
 
-from typing import Union
+from dataclasses import dataclass
+from typing import Any, Union
 
 import torch
+import torch.distributed as dist
 
 from hyper_parallel.data.constants import IGNORE_INDEX
+
+
+@dataclass(frozen=True)
+class DeferredMetric:
+    """Keep Python scalar division exact while delaying the host read until after the optimizer."""
+
+    tensor: torch.Tensor
+    divisor: int = 1
+
+    def __truediv__(self, denominator: int) -> "DeferredMetric":
+        if not isinstance(denominator, int) or denominator < 1:
+            raise ValueError("Expected a positive integer token count")
+        return DeferredMetric(self.tensor, self.divisor * denominator)
+
+    def read(self) -> float:
+        """Materialize the original scalar and divide at Python precision."""
+        return self.tensor.item() / self.divisor
+
+
+class PrefetchedTokenCount:
+    """Copy this microbatch's reduced integer count before the joint graph is launched."""
+
+    def __init__(self, count: torch.Tensor, mesh: Any, device: torch.device) -> None:
+        self.source = count
+        self.version = count._version
+        self.total = count.detach().clone().to(device)
+        if mesh is not None and mesh.size() > 1:
+            dist.all_reduce(self.total, op=dist.ReduceOp.SUM, group=mesh.get_group())
+        self.host = torch.empty_like(self.total, device="cpu", pin_memory=True)
+        self.host.copy_(self.total, non_blocking=True)
+        self.ready = getattr(torch, device.type).Event()
+        self.ready.record()
+
+    def read(self, current: torch.Tensor) -> int:
+        """Join the host copy and reject a changed count rather than normalizing with stale data."""
+        if current is not self.source or current._version != self.version:
+            raise RuntimeError("Loss token count changed during the joint graph")
+        self.ready.synchronize()
+        return max(self.host.item(), 1)
 
 
 def count_loss_token(

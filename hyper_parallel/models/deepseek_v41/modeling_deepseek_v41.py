@@ -72,7 +72,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.in
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressor import CSA2Compressor
 from hyper_parallel.models.deepseek_v41.adapter.data.image_layout import (
-    ImageGrid, ImageLayout, image_geometry,
+    DynamicImageLayout, ImageGrid, ImageLayout, image_geometry,
 )
 from hyper_parallel.models.deepseek_v41.adapter.data.image_processor import (
     IMAGE,
@@ -948,12 +948,24 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             token_types: torch.LongTensor | None, image_inputs: dict[str, Any],
             image_sequence_start: int, encoder_parallel_plan: Any | None,
             encoder_parallel_inputs: Any | None = None,
-            image_layout: ImageLayout | None = None,
+            image_layout: ImageLayout | DynamicImageLayout | None = None,
     ) -> torch.Tensor:
         """Encode images and merge only records owned by this decoder rank."""
         if image_layout is not None and encoder_parallel_plan is None:
             _validate_full_image_inputs(input_ids, token_types, image_sequence_start)
-            features = self._encode_image_features(image_inputs["pixel_values"], image_layout.grids)
+            pixels = image_inputs["pixel_values"]
+            if isinstance(image_layout, DynamicImageLayout):
+                ratio = image_layout.ratio
+                if self.aligner is None or self.vision is None or ratio != self.aligner.downsample_ratio:
+                    raise ValueError("Dynamic image layout requires a matching vision aligner")
+                image_layout = image_layout.resolve(pixels)
+                (height, width, rows, cols), = image_layout.grids
+                encoded = self.vision(pixels, height, width)
+                blocks = encoded.reshape(rows, ratio, cols, ratio, -1)
+                merged = blocks.permute(0, 2, 4, 1, 3).reshape(-1, self.aligner.w1.in_features)
+                features = [self.aligner(merged, input_is_merged=True)]
+            else:
+                features = self._encode_image_features(pixels, image_layout.grids)
             embeddings = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
             if embeddings.shape[:2] != input_ids.shape:
                 raise ValueError("A complete image layout requires unsharded decoder embeddings")
@@ -1139,7 +1151,7 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             image_sequence_start: int = 0,
             encoder_parallel_plan: Any | None = None,
             encoder_parallel_inputs: Any | None = None,
-            image_layout: ImageLayout | None = None,
+            image_layout: ImageLayout | DynamicImageLayout | None = None,
             **kwargs: Any,
     ) -> MoeModelOutputWithPast:
         """Execute image injection, Engram, shared attention, and pipelined mHC.

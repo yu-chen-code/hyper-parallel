@@ -17,7 +17,8 @@
 __all__ = ["VLMTrainer"]
 
 from collections import defaultdict
-from itertools import count, repeat
+from contextlib import ExitStack
+from itertools import count, islice, repeat
 from typing import Any, Dict, Iterator, Optional
 
 import torch
@@ -30,7 +31,8 @@ from hyper_parallel.data.omni.metadata import vlm_sample_metadata
 from hyper_parallel.distributed.encoder_parallel import build_encoder_parallel_runtime
 from hyper_parallel.distributed.encoder_parallel.transport import EncoderParallelBatchTransport
 from hyper_parallel.models.registry import resolve_model_adapter
-from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
+from hyper_parallel.trainer.runtime.loss_aggregation import DeferredMetric, count_loss_token
+from hyper_parallel.core.optimizer.swap_optimizer import is_swap_optimizer
 from hyper_parallel.trainer.runtime.logging import create_logger
 from hyper_parallel.trainer.runtime.memory import print_device_mem_info
 from hyper_parallel.trainer.runtime.memory_profiler import memory_profiler
@@ -40,6 +42,7 @@ from hyper_parallel.trainer.runtime.worker_recovery import (
     recovery_train_loop,
     recovery_train_step,
 )
+from hyper_parallel.trainer.runtime.data_iterator import BackgroundPrefetcher
 from hyper_parallel.trainer.runtime.device import synchronize  # pylint: disable=syntax-error
 from hyper_parallel.trainer.base import BaseTrainer
 from hyper_parallel.data.distributed import DistributedDataLoader
@@ -52,6 +55,8 @@ class VLMTrainer:
     """Compose the VLM training runtime from explicit BaseTrainer stages."""
 
     base: BaseTrainer
+    _defer_metrics = False
+    _prefetch_packed = False
 
     @recovery_constructor
     def __init__(self, config: TrainerConfig) -> None:
@@ -91,6 +96,14 @@ class VLMTrainer:
         self.base._build_lr_scheduler()
         self.base._build_training_context()
         self.base._build_graph_compiler()
+        compiler = self.base.graph_compiler
+        single_graph = (compiler is not None and self.base.num_micro_batches == 1
+                        and not compiler.pass_config.pp_enabled
+                        and getattr(self.base.model, "_hp_pipeline_partition", None) is None)
+        self._defer_metrics = single_graph and compiler.pass_config.fsdp_vlm_reuse
+        self._prefetch_packed = config.optimizer.swap.prefetch_packed
+        if self._prefetch_packed and not single_graph:
+            raise ValueError("Packed VLM prefetch requires a single microbatch without pipeline parallelism")
         self.base._init_callbacks()
 
     def _build_model_assets(self) -> None:
@@ -286,6 +299,8 @@ class VLMTrainer:
         metric_inputs = {**model_inputs, **loss_inputs}
         self.on_micro_step_begin(metric_inputs)
         del metric_inputs
+        if self._defer_metrics:
+            self.base.prefetch_token_count()
         loss, loss_dict = self.base.forward_backward_step(model_inputs, loss_inputs)
         self.on_micro_step_end(loss_dict)
 
@@ -338,12 +353,22 @@ class VLMTrainer:
                     data_iterator,
                 )
 
-                total_loss += loss.item()
-                for loss_name, loss_value in loss_dict.items():
-                    total_loss_dict[loss_name] += loss_value.item()
+                if self._defer_metrics:
+                    total_loss = DeferredMetric(loss.detach())
+                    total_loss_dict = {name: DeferredMetric(value.detach()) for name, value in loss_dict.items()}
+                else:
+                    total_loss += loss.item()
+                    for loss_name, loss_value in loss_dict.items():
+                        total_loss_dict[loss_name] += loss_value.item()
 
-        total_loss, grad_norm = self.base.prepare_optimizer_step(total_loss, total_loss_dict)
-        self.base.step_optimizers_and_schedulers()
+        with ExitStack() as transfers:
+            if self._prefetch_packed:
+                self._stage_optimizer(transfers)
+            total_loss, grad_norm = self.base.prepare_optimizer_step(total_loss, total_loss_dict)
+            self.base.step_optimizers_and_schedulers()
+        if self._defer_metrics:
+            total_loss = total_loss.read()
+            total_loss_dict = {key: item.read() for key, item in total_loss_dict.items()}
 
         # Checkpoint and logging callbacks observe completed optimizer updates.
         self.base.state.global_step += 1
@@ -365,6 +390,16 @@ class VLMTrainer:
         }
         return step_metrics
 
+    def _stage_optimizer(self, transfers: ExitStack) -> None:
+        """Retain staged leaves until the update completes, including exception cleanup."""
+        optimizer = self.base.optimizer
+        if not hasattr(optimizer, "chained_optimizers") and not is_swap_optimizer(optimizer):
+            optimizer = getattr(optimizer, "optimizer", optimizer)
+        for leaf in getattr(optimizer, "chained_optimizers", (optimizer,)):
+            # The first step can bind graph-sharded optimizer state lazily.
+            if is_swap_optimizer(leaf):
+                transfers.enter_context(leaf.runtime.prefetch_packed_state(self.base.device))
+
     @recovery_epoch_initialized
     def _create_data_iterator(self) -> Optional[Iterator[Any]]:
         """Construct the native iterator before consuming this epoch's data."""
@@ -381,17 +416,29 @@ class VLMTrainer:
             start_step = 0
             train_steps = self.base.train_iters - self.base.state.global_step
 
-        for _ in range(start_step, train_steps):
-            try:
-                self.train_step(data_iterator)
-            except StopIteration:
-                optimizers = self.base.optimizer
-                for optimizer in optimizers if isinstance(optimizers, list) else [optimizers]:
-                    optimizer.zero_grad()
-                logger.info(
-                    "epoch:%s Dataloader finished with drop_last %s", epoch, self.base.config.dataloader.drop_last
-                )
-                return True
+        prefetch = None
+        if (self._defer_metrics and not balanced_loader and data_iterator is not None
+                and self.base.config.dataloader.use_background_prefetcher
+                and not self.base.config.checkpoint.save_ckpt):
+            # Never consume a sample belonging to the next epoch. Checkpointed
+            # and balanced loaders keep ownership of their own read cursors.
+            prefetch = BackgroundPrefetcher(islice(data_iterator, max(0, train_steps - start_step)))
+            data_iterator = prefetch
+        try:
+            for _ in range(start_step, train_steps):
+                try:
+                    self.train_step(data_iterator)
+                except StopIteration:
+                    optimizers = self.base.optimizer
+                    for optimizer in optimizers if isinstance(optimizers, list) else [optimizers]:
+                        optimizer.zero_grad()
+                    logger.info(
+                        "epoch:%s Dataloader finished with drop_last %s", epoch, self.base.config.dataloader.drop_last
+                    )
+                    return True
+        finally:
+            if prefetch is not None:
+                prefetch.stop(timeout=None)
 
         return False
 

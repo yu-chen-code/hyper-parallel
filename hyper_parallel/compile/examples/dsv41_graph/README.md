@@ -1,8 +1,47 @@
 # DeepSeek V4.1 Graph Training
 
-For paired multimodal runs on eight Ascend devices with EP8 and FSDP8, see
-[the RSI training example](dsv41_rsi/README.md). It has a separate launcher
-and leaves the text-only recipes below unchanged.
+## Multimodal training on eight Ascend devices
+
+Use [train_vlm.yaml](train_vlm.yaml) with the standard VLM trainer and an editable
+installation of this checkout. The recipe uses EP8, FSDP8, four decoder layers,
+eight routed experts, Engram, full recomputation and BF16 push MegaMoE. Load the
+Ascend environment, SHMEM and a HyperMulticore build with MegaMoeExperts.forward_fx.
+Place the V4.1 release configuration, inference metadata and tokenizer files in
+`./output/dsv41_graph/vlm_assets`. Put image-caption JSONL in `captions.jsonl`
+there with one local image path (`image`) and text (`caption`) per row.
+
+```bash
+assets=./output/dsv41_graph/vlm_assets
+python -m hyper_parallel.models.deepseek_v41.tools.prepare_deepseek_v41_assets \
+  --model-dir "$assets" --output "$assets/engram-b4096.json" \
+  --bucket-base 4096 --parameter-divisor 1 --table-pad-multiple 8
+torchrun --standalone --nproc_per_node=8 scripts/train_vl.py \
+  hyper_parallel/compile/examples/dsv41_graph/train_vlm.yaml
+```
+
+Use one complete image per packed sequence with a 39-column patch grid and
+height divisible by three, for example 39 or 42 rows. Use captions long enough
+to fill the remaining sequence. The runtime checks geometry before replay.
+The compiler traces a joint forward, loss, recomputation and backward graph.
+Clipping and the optimizer remain outside it.
+
+- `compile.fsdp_vlm_reuse` enables block bucketing, shared immutable vision
+  weights and output projection reuse for recognized graphs. The trainer also
+  defers scalar reads for a single microbatch. `fsdp_prefetch_depth` controls
+  per-graph lookahead. Retained weights live through backward. The optional
+  background loader stops at the final step and is disabled for balanced
+  loaders and checkpoint saves.
+- `optimizer.muon_config.muon_owner_exchange` sends even row shards to their
+  compute owners. `muon_rowwise_ns_min_numel` splits large untransformed BF16
+  products by output rows. Zero disables the row optimization.
+- `optimizer.swap.prefetch_packed` overlaps a full device copy of packed state
+  with outstanding graph work. Disable it on memory-constrained devices to use
+  the two-buffer pipeline. It requires a single microbatch without pipeline parallelism.
+- To compare with eager, keep `apply_probs_before_fc2: true` for both modes.
+  Turn off `compile.enabled`, `compile.use_joint_graph`, `compile.fsdp_vlm_reuse`,
+  packed prefetch and both Muon optimizations for the eager run.
+
+## Text training
 
 This example runs native `TextTrainer` / `GraphCompiler` training on eight Ascend
 NPUs with **FSDP4 + TP2/SP + EP2** (expert EDP4), BF16, sequence length 2304,

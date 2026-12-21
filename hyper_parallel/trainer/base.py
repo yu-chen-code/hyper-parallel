@@ -77,7 +77,7 @@ from hyper_parallel.trainer.runtime.distributed import (
     initialize_distributed,
 )
 from hyper_parallel.trainer.runtime.logging import setup_logging
-from hyper_parallel.trainer.runtime.loss_aggregation import count_loss_token
+from hyper_parallel.trainer.runtime.loss_aggregation import PrefetchedTokenCount, count_loss_token
 from hyper_parallel.trainer.runtime.metrics import mean_global_loss
 from hyper_parallel.components.losses.aux_loss import aux_loss_scale_context, bind_aux_loss_scale
 from hyper_parallel.trainer.callbacks.moe_monitor_callback import MoEMonitorCallback
@@ -1398,13 +1398,28 @@ class BaseTrainer(Stateful, ABC):
             )
             self.fsdp_runtime_diagnostics.validate_before_optimizer_step()
 
+    _pending_token_count: Optional[PrefetchedTokenCount] = None
+
+    def prefetch_token_count(self) -> None:
+        """Start the single-microbatch VLM token reduction on the current device stream."""
+        count = self.current_token_counts.get("foundation_tokens")
+        if (self.num_micro_batches == 1 and count is not None and count.numel() == 1
+                and count.dtype in (torch.int32, torch.int64) and self.device.type in ("npu", "cuda")):
+            self._pending_token_count = PrefetchedTokenCount(count, self.mesh.dp_cp_mesh, self.device)
+
     def begin_loss_step(self) -> None:
         """Reset scalar counters before reading the next optimizer step."""
         self.step_token_counts = {}
+        self._pending_token_count = None
 
     def _loss_denominator(self) -> float:
         """Return the optimizer-step valid-token count across DP/CP."""
         family = self.loss_names[0].split("_loss", maxsplit=1)[0]
+        if self._pending_token_count is not None:
+            pending, self._pending_token_count = self._pending_token_count, None
+            if family == "foundation":
+                return pending.read(self.current_token_counts["foundation_tokens"])
+            pending.ready.synchronize()
         count = self.step_token_counts[f"{family}_tokens"].detach().clone()
         mesh = self.mesh.dp_cp_mesh
         if mesh is not None and mesh.size() > 1:
@@ -1485,6 +1500,8 @@ class BaseTrainer(Stateful, ABC):
         post_clip_norm = None
         compiler = getattr(self, "graph_compiler", None)
         clip_kwargs = {"parameter_layouts": compiler.parameter_layouts} if compiler is not None else {}
+        if compiler is not None and getattr(getattr(compiler, "pass_config", None), "fsdp_vlm_reuse", False) is True:
+            clip_kwargs["valid_local_shapes"] = compiler.valid_local_shapes
         if self.pipeline_runtime is not None or self.graph_pipeline_enabled:
             clip_kwargs["pp_group"] = self.mesh.pp_mesh.get_group()
         if max_grad_norm > 0:

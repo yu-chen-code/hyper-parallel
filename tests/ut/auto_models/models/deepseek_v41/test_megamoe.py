@@ -472,6 +472,16 @@ class TestDeepseekV41MegaMoe(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'Configure every expert'):
                     DeepseekV41MegaMoeExperts.prepare_runtime_group([model.model.layers[0].mlp.experts])
 
+    def test_eager_probability_placement(self) -> None:
+        """Align BF16 push with the joint graph while preserving the eager executor."""
+        experts = DeepseekV41MegaMoeExperts(module=_source(), apply_probs_before_fc2=True)
+        self.addCleanup(experts.close_runtime)
+        experts.configure(None, 2)
+        self.assertTrue(experts._executor.apply_probs_before_fc2)
+        self.assertFalse(experts._graph_compiler)
+        with self.assertRaisesRegex(ValueError, "push"):
+            DeepseekV41MegaMoeExperts(module=_source(), dispatch_mode="pull", apply_probs_before_fc2=True)
+
     def test_dispatch_transports_and_capacity_options(self) -> None:
         """Feature: DSV4.1 automatic-token integration.
         Description: Forward capacity settings for push and pull to the native executor.

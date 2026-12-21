@@ -68,6 +68,45 @@ class TestVLMTrainer(unittest.TestCase):
         base._callbacks = [meter]  # pylint: disable=protected-access  # Install callbacks in the lightweight fixture.
         return trainer
 
+    def test_bounded_input_prefetch(self) -> None:
+        """Do not advance the loader beyond the final scheduled training step."""
+        trainer = self._make_trainer(1)
+        trainer._defer_metrics = True
+        trainer.base.train_steps = trainer.base.train_iters = 3
+        trainer.base.config = SimpleNamespace(
+            dataloader=SimpleNamespace(use_background_prefetcher=True),
+            checkpoint=SimpleNamespace(save_ckpt=False),
+        )
+        source = iter(range(4))
+        records = []
+        trainer._create_data_iterator = Mock(return_value=source)
+        trainer.train_step = lambda it: records.append(next(it))
+        self.assertFalse(trainer._train_epoch(0, False))
+        self.assertEqual(records, [0, 1, 2])
+        self.assertEqual(next(source), 3)
+
+    def test_deferred_single_step_scalars(self) -> None:
+        """Observe metrics after the update while retaining Python division precision."""
+        trainer = self._make_trainer(1)
+        trainer._defer_metrics = True
+        trainer.base.device = torch.device("cpu")
+        inputs = {"input_ids": torch.ones(1, 12, dtype=torch.long)}
+        trainer.base.get_batch = Mock(return_value=(inputs, {"labels": inputs["input_ids"]}))
+        value = torch.tensor(902.3515625)
+        trainer.base.forward_backward_step = Mock(return_value=(value, {"foundation_loss": value}))
+
+        def normalize(loss, metrics):
+            metrics["foundation_loss"] /= 997
+            return loss / 997, 0.5
+
+        trainer.base.prepare_optimizer_step = normalize
+        trainer.on_step_end = Mock()
+        result = trainer.train_step(iter([inputs]))
+        expected = 902.3515625 / 997
+        self.assertEqual(result["loss"], expected)
+        self.assertEqual(trainer.on_step_end.call_args.kwargs["loss_dict"]["foundation_loss"], expected)
+        trainer.base.step_optimizers_and_schedulers.assert_called_once()
+
     def test_flattened_micro_batches_keep_logical_sample_count(self) -> None:
         """Count original rows through real callbacks without changing model inputs."""
         trainer = self._make_trainer(2)
