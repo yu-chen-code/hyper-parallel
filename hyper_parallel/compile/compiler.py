@@ -36,6 +36,7 @@ import math
 import random
 from contextlib import contextmanager
 from copy import copy
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -55,7 +56,7 @@ from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.models.build_options import FSDP2Config, get_device_type
 from hyper_parallel.models.external_state import get_model_external_state
 
-from . import checkpoint_metadata, optimizer_state
+from . import artifact, artifact_guards, checkpoint_metadata, optimizer_state
 from .mixed_precision import GraphMixedPrecision
 from .replica_gradients import ReplicaGradients, ReplicaLayout
 from .pass_config import (
@@ -71,14 +72,20 @@ from .passes.parallel.pp_pass import PpPass
 from .passes.activation_checkpoint import prepare_activation_checkpoint
 from .passes.aclgraph_runtime import teardown_aclgraph
 from .tracer.dynamic_shapes import has_dynamic_marks
-from .tracer.graph_tracer import logical_parameter_shapes, run_traced_graph, trace_model_graph
+from .tracer.graph_tracer import (
+    _input_builder,
+    _validate_container_aliases,
+    logical_parameter_shapes,
+    run_traced_graph,
+    trace_model_graph,
+)
 
 _LOG = logging.getLogger(__name__)
 
 
 @contextmanager
 def _preserve_python_rng():
-    """Keep tracing and graph passes from advancing the training RNG.
+    """Keep compilation, artifact restore and their callbacks from advancing the training RNG.
 
     Lazy compilation happens again after checkpoint restore. Compiler-only
     random draws must not change the restored Python random stream.
@@ -221,6 +228,8 @@ class GraphCompiler:
         self._post_compile_hooks: List[Callable[[], None]] = []
         self._post_compile_error: Optional[BaseException] = None
         self._compile_started = False
+        self._has_trainer_config = trainer_config is not None
+        self._artifact_signature: Optional[dict[str, str]] = None
         self.device = device or torch.device(get_device_type())
 
         self.pass_config.validate()
@@ -474,6 +483,107 @@ class GraphCompiler:
         """
         self._compile(inputs, full_pp_batch=False)
 
+    def _check_fresh(self) -> None:
+        if self._compile_started:
+            raise RuntimeError(
+                "GraphCompiler.compile() may only be called once: the "
+                "partitioning passes mutate the live model in place, so "
+                "re-compiling (even after a failed attempt) would trace an "
+                "already-partitioned model"
+            )
+
+    def _artifact_key(self, inputs: dict) -> dict[str, str]:
+        if self.dynamic:
+            raise ValueError("Graph artifacts do not support dynamic shapes")
+        if (self._has_trainer_config or self._mesh_context is not None or self.source_shard_info is not None
+                or self._requires_replica_sync is not None or getattr(self.model, "_graph_init_shards", None)):
+            raise ValueError("Graph artifacts do not support trainer, sharding or parallel contexts")
+        return artifact_guards.signature(self.model, self.train_fn, inputs, self.pass_config, self.device)
+
+    def _prepare_artifact(self, inputs: dict) -> dict[str, str]:
+        self._check_fresh()
+        try:
+            self._prepare_pytree()
+        except BaseException:
+            # The callback may have partially modified the model. Do not retry it lazily.
+            self._compile_started = True
+            raise
+        key = self._artifact_key(inputs)
+        self._validate_compile_mode()
+        return key
+
+    def _validate_artifact(self, inputs: dict) -> None:
+        current = self._artifact_key(inputs)
+        for key, value in self._artifact_signature.items():
+            if current[key] != value:
+                raise ValueError(f"Graph artifact {key} changed since compilation")
+
+    @_preserve_python_rng()
+    def compile_and_save(self, path: str | Path, /, **inputs: Any) -> Path:
+        """Compile once and atomically store a static CPU joint graph.
+
+        Args:
+            path: Local file in an existing trusted directory.
+            **inputs: Representative keyword inputs, as for compile().
+
+        Returns:
+            The destination path after a successful replacement.
+
+        Raises:
+            ValueError: The workload or graph is outside the supported subset.
+            OSError: Storage failed. Rebuild the compiler before retrying.
+        """
+        destination = Path(path)
+        key = self._prepare_artifact(inputs)
+        self.compile(**inputs)
+        self._artifact_signature = key
+        try:
+            self._validate_artifact(inputs)
+            artifact.save(destination, self._joint_graph, self.model, inputs, key)
+        except Exception:
+            # The passes have already run. Do not allow an implicit retry.
+            self._joint_graph = None
+            raise
+        return destination
+
+    @_preserve_python_rng()
+    def load(self, path: str | Path, inputs: dict[str, Any], *, trusted: bool = False) -> artifact.LoadResult:
+        """Restore a trusted local joint graph on a fresh compiler.
+
+        Args:
+            path: File produced by compile_and_save().
+            inputs: Current keyword input sample used to check the static contract.
+            trusted: Explicitly permit execution of this local artifact. Its
+                checksum detects corruption but cannot authenticate its author.
+
+        Returns:
+            A result with hit and reason. On a miss, call compile()
+            or compile_and_save() on this compiler to rebuild.
+
+        Raises:
+            ValueError: Missing trust, unsupported mode or invalid artifact.
+            RuntimeError: Compilation already started or graph initialization failed.
+        """
+        if trusted is not True:
+            raise ValueError("Only load trusted local graph artifacts with trusted=True")
+        key = self._prepare_artifact(inputs)
+        result, joint = artifact.load(Path(path), self.model, inputs, key)
+        if joint is not None:
+            self._compile_started = True
+            self._artifact_signature = key
+            self._parameter_shapes = joint.param_shapes
+            self._finish_compile(joint)
+            # Hooks may restore live tensor values, but must preserve all specialization guards.
+            try:
+                self._validate_artifact(inputs)
+            except BaseException as exc:
+                self._post_compile_error = exc
+                self._joint_graph = None
+                if isinstance(exc, Exception):
+                    raise RuntimeError(f"Graph artifact initialization failed: {exc}") from exc
+                raise
+        return result
+
     @staticmethod
     def _first_pp_microbatch(inputs: dict, size: int) -> dict:
         """Slice batched leaves once per tensor, preserving repeated input identities."""
@@ -490,18 +600,13 @@ class GraphCompiler:
                 raise ValueError(f"PP expected batch size {batch} for all batched inputs, got {value.shape[0]}")
             if id(value) not in views:
                 views[id(value)] = value[:size]
-        return spec.unflatten([views.get(id(value), value) for value in leaves])
+        build, _ = _input_builder(inputs, leaves, spec)
+        return build([views.get(id(value), value) for value in leaves])
 
     @_preserve_python_rng()
     def _compile(self, inputs: dict, *, full_pp_batch: bool) -> None:
         """Prepare the trace sample after any custom pytree registration."""
-        if self._compile_started:
-            raise RuntimeError(
-                "GraphCompiler.compile() may only be called once: the "
-                "partitioning passes mutate the live model in place, so "
-                "re-compiling (even after a failed attempt) would trace an "
-                "already-partitioned model"
-            )
+        self._check_fresh()
         self._validate_compile_mode()
         self._prepare_pytree()
         if self.pass_config.pp_enabled and has_dynamic_marks(tree_flatten(inputs)[0]):
@@ -550,7 +655,10 @@ class GraphCompiler:
         self._replica_sync_prepared = pass_kwargs.get("defer_replica_all_reduce", False)
         # Partitioning passes may return a new GraphModule.
         joint_graph.graph_module = pipeline.run(joint_graph.graph_module, **pass_kwargs)
+        self._finish_compile(joint_graph)
 
+    def _finish_compile(self, joint_graph: Any) -> None:
+        """Publish a fully built graph and run the existing restore hooks once."""
         if joint_graph.input_guards is not None:
             joint_graph.input_guards.refresh()
         self._joint_graph = joint_graph
@@ -807,12 +915,13 @@ class GraphCompiler:
         # The grouped stub has a different pytree from the traced microbatch.
         # Check every original batch before any stage starts communication.
         guards = getattr(self._joint_graph, "input_guards", None)
-        if guards is not None:
-            for index, batch in enumerate(micro_batches):
-                try:
+        for index, batch in enumerate(micro_batches):
+            try:
+                _validate_container_aliases(self._joint_graph.graph_module, batch)
+                if guards is not None:
                     guards.validate(self._pp_input_spec.flatten_up_to(batch))
-                except ValueError as exc:
-                    raise ValueError(f"Invalid graph PP micro-batch {index}: {exc}") from exc
+            except ValueError as exc:
+                raise ValueError(f"Invalid graph PP micro-batch {index}: {exc}") from exc
 
         loss, grads, loss_dict = self._run_graph(validate_inputs=False, **run_inputs)
         self._accumulate_grads(grads)
@@ -2175,6 +2284,9 @@ class GraphCompiler:
                 "Graph not compiled. Call compiler.compile() or "
                 "compiler.forward_backward() first."
             )
+
+        if self._artifact_signature is not None:
+            self._validate_artifact(inputs)
 
         # The joint graph's parameters/buffers are static inputs: feed the
         # live (FSDP-sharded) model state in FQN order each step.

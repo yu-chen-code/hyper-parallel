@@ -854,6 +854,55 @@ class TestACLGraphPass(unittest.TestCase):
 class TestACLGraphIntegration(unittest.TestCase):
     """Check configuration projection, replacement graphs and cleanup owners."""
 
+    def test_replacement_preserves_container_sharing(self) -> None:
+        """Feature: Graph input container sharing.
+        Description: Create a replacement FX module for an ACLGraph partition.
+        Expectation: It retains the original input sharing checks.
+        """
+        def _train(model, value, padding):
+            loss = model(value).sum() * (1 if padding[0] is padding[1] else -1)
+            return loss, {"metric": loss.detach()}
+
+        model = torch.nn.Linear(2, 2)
+        compiler = GraphCompiler(model, _train, PassConfig(fsdp_enabled=False), device=torch.device("cpu"))
+        x = torch.ones(2, 2)
+        child = [x]
+        compiler.compile(value=x, padding=[child, child])
+        original = compiler.joint_graph.graph_module
+        original.fsdp_sharded_param_names = {"weight"}
+        original.fsdp_padded_params = {"weight": (2, 4)}
+        replacement = torch.fx.GraphModule(original, copy.deepcopy(original.graph))
+        self.assertIsNotNone(original.user_container_aliases)
+        self.assertFalse(hasattr(replacement, "user_container_aliases"))
+        with patch.object(passes, "_has_npu_work", return_value=True), \
+                patch.object(passes, "prepare_aclgraph_runtime"), \
+                patch.object(passes, "_partition_graph", return_value=replacement) as partition:
+            result = passes.ACLGraphPass().run(original, PassConfig(aclgraph_mode="static"))
+        partition.assert_called_once()
+        self.assertIs(result, replacement)
+        for name in ("state_fqns", "state_is_param", "num_state_inputs", "user_inputs_spec", "loss_dict_keys",
+                     "fsdp_sharded_param_names", "fsdp_padded_params", "user_container_aliases"):
+            with self.subTest(field=name):
+                self.assertEqual(getattr(result, name), getattr(original, name))
+        compiler.joint_graph.graph_module = result
+        value = x + 1
+        shared = [value]
+        expected, metrics = _train(model, value, [shared, shared])
+        grads = torch.autograd.grad(expected, tuple(model.parameters()))
+        loss, named = compiler.forward_backward(value=value, padding=[shared, shared])
+        torch.testing.assert_close(loss, expected)
+        torch.testing.assert_close(named, metrics)
+        self.assertEqual(list(named), ["metric"])
+        for parameter, grad in zip(model.parameters(), grads):
+            torch.testing.assert_close(parameter.grad, grad)
+        model.zero_grad(set_to_none=True)
+        with patch.object(replacement, "forward", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "pytree structure"):
+                compiler.forward_backward(value=value, padding=(shared, shared))
+            with self.assertRaisesRegex(ValueError, "container sharing"):
+                compiler.forward_backward(value=value, padding=[shared, [value]])
+        self.assertIsNone(model.weight.grad)
+
     def test_config_validation_and_projection(self):
         """Capture is opt-in, YAML modes are validated, and projection preserves it."""
         self.assertEqual(PassConfig().aclgraph_mode, "off")

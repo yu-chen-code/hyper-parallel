@@ -46,7 +46,7 @@ from torch import nn
 from hyper_parallel.compile.compiler import GraphCompiler
 from hyper_parallel.compile.pass_config import PassConfig
 from hyper_parallel.compile.replica_gradients import ReplicaGradients, ReplicaLayout
-from hyper_parallel.compile.tracer.graph_tracer import run_traced_graph
+from hyper_parallel.compile.tracer.graph_tracer import run_traced_graph, trace_model_graph
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.compressed_sparse_attention2 import (
     SharedCompressedAttentionState,
 )
@@ -2435,6 +2435,120 @@ class TestParameterLayoutMeshFallback(unittest.TestCase):
 
 class TestGraphCompilerMicroBatches(unittest.TestCase):
     """Whole-step entry point used by Trainer-driven graph PP."""
+
+    def test_whole_step_checks_container_sharing(self) -> None:
+        """Feature: Graph input container sharing.
+        Description: Supply reordered or differently shared microbatches.
+        Expectation: Inconsistent sharing is rejected before grouping.
+        """
+        def _train(model, x, pack, scale):
+            sign = 1 if pack["left"] is pack["right"] else -1
+            return (model(x) + pack["other"][0]).sum() * scale * sign
+
+        def _sample(shared, reverse=False):
+            x = torch.ones(2, 4)
+            first = [x]
+            pack = {"left": first, "right": first if shared else [x], "other": [x + 1]}
+            if reverse:
+                return {"scale": 2, "pack": dict(reversed(list(pack.items()))), "x": x}
+            return {"x": x, "pack": pack, "scale": 2}
+
+        def _install_schedule():
+            graph = compiler.joint_graph.graph_module
+            graph.pp_schedule = SimpleNamespace(grad_reduction="sum", num_microbatches=2)
+            graph.user_inputs_spec = None  # A grouped PP stub receives lists in place of the original leaves.
+
+        config = PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2)
+        compiler = GraphCompiler(_make_model(), _train, config, device=torch.device("cpu"))
+        compiler.add_post_compile_hook(_install_schedule)
+        first, second = _sample(True), _sample(True, reverse=True)
+        with patch.object(compiler, "_run_graph", return_value=(torch.zeros(()), [], {})) as run, \
+                patch.object(compiler, "_accumulate_grads"):
+            with self.assertRaisesRegex(ValueError, "micro-batch 1.*container sharing"):
+                compiler.forward_backward_micro_batches([first, _sample(False)])
+            run.assert_not_called()
+            for left in (first, _sample(True, reverse=True)):
+                compiler.forward_backward_micro_batches([left, second])
+                fields = run.call_args.kwargs
+                self.assertEqual(list(fields["pack"]), ["left", "right", "other"])
+                self.assertIs(fields["pack"]["left"][0][1], second["x"])
+                self.assertIs(fields["pack"]["other"][0][0], left["pack"]["other"][0])
+            self.assertEqual(run.call_count, 2)
+            run.reset_mock()
+            for index, batches in enumerate(([_sample(False), _sample(False)], [second, _sample(False, reverse=True)])):
+                reason = f"micro-batch {index}.*container sharing"
+                with self.subTest(index=index), self.assertRaisesRegex(ValueError, reason):
+                    compiler.forward_backward_micro_batches(batches)
+            run.assert_not_called()
+        self.assertIsNone(compiler.model.weight.grad)
+
+    def test_lazy_pp_preserves_container_sharing(self) -> None:
+        """Feature: Graph input container sharing.
+        Description: Compile a pipeline from its first sliced microbatch.
+        Expectation: Aliases persist across slicing and later updates.
+        """
+        def _train(model, x, repeat, padding):
+            sign = 1 if padding[0] is padding[1] else -1
+            return model(x[:1] + repeat[:1] + padding[0][0][:1]).sum() * sign
+
+        def _sample(x, shared):
+            child = [x]
+            return {"x": x, "repeat": x, "padding": [child, child if shared else [x]]}
+
+        def _guard_inputs(leaves):
+            views = {id(value): value[:2] for value in leaves}
+            return [views[id(value)] for value in leaves]
+
+        def _install_schedule(graph, **_):
+            graph.pp_schedule = SimpleNamespace(grad_reduction="mean", guard_inputs=_guard_inputs)
+            return graph
+
+        for shared in (True, False):
+            with self.subTest(shared=shared), \
+                    patch("hyper_parallel.compile.compiler.PpPass.is_active", return_value=True), \
+                    patch("hyper_parallel.compile.compiler.PassPipeline.from_config") as factory, \
+                    patch("hyper_parallel.compile.compiler.trace_model_graph", wraps=trace_model_graph) as trace:
+                factory.return_value.run.side_effect = _install_schedule
+                model = _make_model()
+                config = PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=2)
+                compiler = GraphCompiler(model, _train, config, device=torch.device("cpu"))
+                x = torch.arange(16, dtype=torch.float32).view(4, 4)
+                for current in (x, x + 1):
+                    inputs = _sample(current, shared)
+                    expected = _train(model, **inputs)
+                    grads = torch.autograd.grad(expected, tuple(model.parameters()))
+                    loss, _ = compiler.forward_backward(**inputs)
+                    torch.testing.assert_close(loss, expected)
+                    for parameter, grad in zip(model.parameters(), grads):
+                        torch.testing.assert_close(parameter.grad, grad)
+                    model.zero_grad(set_to_none=True)
+                trace.assert_called_once()
+                traced = trace.call_args.args[2]
+                torch.testing.assert_close(traced["x"], x[:2])
+                self.assertIs(traced["repeat"], traced["x"])
+                for child in traced["padding"]:
+                    self.assertIs(child[0], traced["x"])
+                self.assertEqual(traced["padding"][0] is traced["padding"][1], shared)
+                with patch.object(compiler.joint_graph.graph_module, "forward", side_effect=AssertionError):
+                    with self.assertRaisesRegex(ValueError, "container sharing"):
+                        compiler.forward_backward(**_sample(x, not shared))
+                self.assertIsNone(model.weight.grad)
+
+    def test_pp_slice_validates_batch_dimensions(self) -> None:
+        """Feature: Graph input container sharing.
+        Description: Slice inputs with invalid leading dimensions.
+        Expectation: Invalid sizes are rejected before tracing.
+        """
+        with self.assertRaisesRegex(ValueError, "pp_microbatch_size"):
+            PassConfig(pp_enabled=True, pp_degree=2, pp_microbatch_size=0).validate()
+        for inputs, reason in (
+            ({"x": torch.ones(())}, "at least one batched"),
+            ({"x": torch.ones(0, 4)}, "positive batch size"),
+            ({"x": torch.ones(3, 4)}, "divisible"),
+            ({"x": torch.ones(4, 4), "y": [torch.ones(2, 4)]}, "expected batch size"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                GraphCompiler._first_pp_microbatch(inputs, 2)
 
     def test_whole_step_registers_pytree_before_validation(self) -> None:
         """Register custom leaves once across invalid input, lazy compilation and replay."""

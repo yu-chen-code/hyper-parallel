@@ -38,6 +38,7 @@ Usage Example:
     loss = compiler.forward_backward(input_ids=input_ids, labels=labels)  # grads -> param.grad
 """
 
+from .artifact import LoadResult
 from .compiler import GraphCompiler
 
 from .pass_config import PassConfig
@@ -45,4 +46,5 @@ from .pass_config import PassConfig
 __all__ = [
     "PassConfig",
     "GraphCompiler",
+    "LoadResult",
 ]
