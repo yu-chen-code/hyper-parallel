@@ -547,6 +547,158 @@ for batch in dataloader:
     optimizer.zero_grad()
 ```
 
+## Store and load a static CPU training graph
+
+For a small, fixed-shape job, keep the **post-pass forward and backward FX graph** in a trusted local
+directory. Run the following as `train.py` twice from the same source path. For example, use
+`python train.py ./train.hpg 41` and then `python train.py ./train.hpg 97` in separate processes.
+Use a private directory you own. The different seeds demonstrate that the second job uses new weights.
+
+```python
+from pathlib import Path
+import sys
+
+import torch
+from hyper_parallel.compile import GraphCompiler, PassConfig
+
+
+def train(model, x, target):
+    return (model(x) - target).square().mean()
+
+
+path = Path(sys.argv[1])
+torch.manual_seed(int(sys.argv[2]))
+model = torch.nn.Linear(4, 2).train()
+optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+# When resuming, restore your model and optimizer checkpoint here.
+batch = {"x": torch.randn(8, 4), "target": torch.randn(8, 2)}
+compiler = GraphCompiler(model, train, PassConfig(fsdp_enabled=False), device=torch.device("cpu"))
+
+# Set trusted=True only for a file whose origin and directory you control.
+result = compiler.load(path, batch, trusted=True)
+print(result.reason)
+if not result.hit:
+    saved = compiler.compile_and_save(path, **batch)
+    print("saved", saved)
+
+optimizer.zero_grad(set_to_none=True)
+loss, metrics = compiler.forward_backward(**batch)
+optimizer.step()
+print("loss", loss.item())
+```
+
+### Lifecycle and diagnostics
+
+- `compile_and_save(path, **batch)` takes a fresh compiler, traces, runs the pass pipeline, checks
+  restorability and replaces the file atomically. Its return value is the saved path. Use it directly
+  to create the first artifact. Ordinary `compile` and lazy `forward_backward` do no artifact I/O.
+- `load(path, batch, trusted=True)` accepts a keyword **dict**. On `hit`, it validates the program
+  with storage-free meta tensors, builds FX nodes and generates their Python wrapper. It skips model
+  tracing, autograd capture and the pass pipeline. The caller still runs the optimizer.
+- A missing file or compatibility mismatch gives `LoadResult(hit=False, reason=...)`. Read the reason
+  (for example `inputs mismatch` or `train_fn mismatch`). Rebuild as above, call
+  `compiler.compile(**batch)` to leave the file alone, or let the first training call compile lazily.
+  A change after successful loading requires a fresh compiler and a matching sample.
+- Unsupported modes, untrusted input and malformed data raise errors. Check the exception and file
+  provenance. Remove or replace a damaged file only after verifying its origin. I/O failures may also
+  raise `OSError`. If saving fails after the passes, or a preparation or initialization callback fails,
+  rebuild the model and compiler. The one-compile rule applies to a hit too.
+- The pytree preparation callback runs before input validation. A miss followed by compilation on the
+  same compiler reuses that preparation. Post-compile callbacks run once on the live model before the
+  first training call. Before reporting a hit, `load` checks compatibility again. Restoring parameter
+  and buffer values in place is supported. Changing a static coefficient, training mode or effective
+  pass configuration during initialization raises `RuntimeError`. Rebuild the model and compiler after
+  such a failure. Both artifact operations restore Python's `random` state on return or exception,
+  including random draws in those callbacks. This protection does not restore Torch or user-owned generators.
+- An artifact holds the operator program, ordered state and gradient names, unused parameters, named
+  loss keys and compatibility fingerprints. A **training checkpoint** supplies weights, buffers,
+  optimizer state, RNG and progress. Each step reads current parameters and buffers by name and
+  accumulates gradients until the caller clears them. Tied weights have one slot. Unused parameters
+  retain the usual missing-gradient behavior.
+
+### Supported scope and compatibility
+
+Verified on Windows x86-64 with CPython 3.10.20 and PyTorch 2.14.0+cpu.
+
+| Area | Static CPU format v1 |
+| --- | --- |
+| Execution | Single process, no initialized process group, ordinary grad mode, no autocast. No trainer config, mesh, source sharding, PP, multi-rank DP, bucketing, activation checkpointing, Inductor or ACLGraph. The default FSDP pass is inert without a process group. |
+| Inputs | Ordered string-key dictionaries, lists and tuples of plain strided CPU tensors or primitive leaves. Match keys, nesting, constants (including type), shape, stride, storage offset, dtype, flags and sharing of containers, tensors and storage. No dynamic dimensions or marks. Static InputGuards also run on replay. |
+| Model | Pure Python training function and modules with fixed control flow, ordinary parameters and buffers, and simple static attributes. The key includes module types and order, training flags, code, defaults, supported closures/globals, tensor metadata, parameter order, sharing and trainability. Tensor values can change. |
+| Program | Functional single-output ATen subset for small dense networks, including linear layers, ReLU and squared error. See the [operator list](artifact.py). No captured tensor constants, mutation, random operators or custom module hooks. |
+| Runtime | Match the full pass configuration, device, precision and deterministic settings, compiler source, format, Python and Torch versions, OS, processor and CPU capability. Code-location changes alone can invalidate a key. |
+
+Loading and subsequent training calls check Python mixins throughout the module's inheritance order,
+including those following `nn.Module`. Ordinary attributes such as `feature_hooks` participate in the key.
+Static lists, tuples and string-keyed dictionaries must retain their contents, order and sharing relationships.
+The key records sharing between static attributes, function defaults and code constants, including strings,
+integers, floats and tuples. For example, an attribute can compare equal to a local string constant yet
+select a different `is` branch. The check also covers custom attributes on Python helper functions used by
+the training function. Opaque values and cyclic containers raise `ValueError`.
+
+Static tracing preserves shared containers within plain nested inputs. For example, `padding=[child, child]`
+uses one sublist in the training function. Two separately constructed equal sublists can select another branch.
+Use the same sharing pattern for loading and subsequent calls. New tensor data is allowed. A change to sharing
+causes an input mismatch at load or an error before replay. Recompile with the new sample.
+
+Keep input containers separate from model attributes and static function dependencies. Tracing rebuilds
+the inputs separately, so even a nested list, tuple or dictionary shared with an attribute, default argument,
+closure or code constant raises `ValueError` on save, load and replay. For example, `first` and `second` may
+both refer to one tuple equal to `model.marker`. They cannot refer to `model.marker` itself. Use distinct
+objects only when that preserves the intended computation. Otherwise use eager training.
+
+In ordinary static compilation, pipeline slicing retains repeated tensors and shared input containers.
+The whole-step pipeline checks each original microbatch against the traced sharing pattern before running
+the schedule. Dictionary insertion order may vary here because fields bind in the first microbatch's order.
+An ACLGraph partition that replaces the graph module keeps the same input guards. Pipeline parallelism
+and ACLGraph remain outside the Store / Load support matrix.
+
+Registered module hooks and tensor gradient hooks are unsupported. The joint graph writes parameter gradients
+directly. An active `register_hook` or `register_post_accumulate_grad_hook` on a parameter, buffer or input
+therefore raises `ValueError` before capture, load or replay, including when registered after a hit.
+If training relies on these hooks, use eager autograd.
+
+String membership tests such as `kind in {"train", "valid"}` can reuse a graph across Python hash seeds.
+Only the members of the constant set determine this part of the key. Set iteration can change order across
+processes. Runtime set construction (including a literal with a variable or default argument), iteration
+over a constant set and other set dependencies are unsupported. Use a tuple for a fixed iteration order.
+Dictionary key and item views can also produce unordered sets, for example `a.keys() & b.keys()`.
+The artifact checks conservatively reject access to `.keys` and `.items` in traced Python functions,
+including bound methods and attributes with those names. To follow insertion order, iterate directly over
+the dictionary and read each value by key. Modules may register non-persistent buffers. Access them
+by name in a fixed order. Reading `_non_persistent_buffers_set` in traced code is rejected because
+its iteration order can change after a restart.
+
+Use Unicode scalar values in static strings, dictionary keys, input constants and named losses. Chinese
+text and supplementary characters such as U+1F600 are supported. Loss names retain their exact characters
+and order. Python strings containing any surrogate code point (U+D800 through U+DFFF), even a high and low
+surrogate together, are rejected. Those two code points could otherwise collapse into a single JSON character.
+
+Use ordinary compilation for functions depending on external state, side effects, reflection, runtime patches,
+data-dependent control flow or custom dispatch. Arbitrary Python behavior cannot be inferred from a fingerprint.
+Opaque attributes, unsupported code dependencies and operators outside the list are rejected. An unsupported
+workload can use the existing ordinary compiler within its own support limits.
+
+### Trust and resource limits
+
+Only load artifacts you produced and protected. The format is UTF-8 JSON preceded by the SHA-256 digest
+of the payload and a newline. The digest detects accidental corruption. Anyone who can replace the file
+can also replace its digest and change your training computation. There is no pickle or embedded Python
+source. Executing the restored FX program still runs native Torch operators. The loader is no sandbox.
+
+Before fingerprinting or flattening the inputs, save, load and replay reject cycles and limit the input
+tree to 32 nested containers and 1,024 visits. The keyword dictionary counts as the first container and
+visit. Each child value costs a visit, including empty containers. Shared subtrees count again on each
+occurrence. The 256 input slots include distinct model parameters and buffers plus every expanded user
+leaf, including constants and repeated tensors.
+
+The file must be a regular file (no symlink) of at most 1 MiB. For this small CPU workload the reader
+limits the graph to 2,048 operator calls, 256 names per list, 512 characters per name,
+eight positional and eight keyword arguments per call, rank eight and dimension size 1,048,576.
+Inputs and intermediate tensor results together must fit a 256 MiB logical byte budget. Each view counts
+at its expanded size to bound later materialization. The checks bound restoration work and catch excessive
+shapes before real graph execution. They do not impose an OS memory or running-time quota.
+
 ## Dynamic input shapes
 
 By default, inputs have static shapes. With `dynamic=True`, the joint tracer

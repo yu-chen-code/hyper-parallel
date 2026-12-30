@@ -503,13 +503,53 @@ def _validate_trace_leaves(leaves: list[Any]) -> None:
             )
 
 
+def _container_aliases(inputs: dict) -> tuple[int, ...] | None:
+    """Record plain input container identities independently of dictionary insertion order."""
+    seen, order = {}, []
+
+    def _visit(value):
+        if type(value) not in (dict, tuple, list):
+            return type(value) in (*_ALLOWED_LEAF_TYPES, nn.Parameter)
+        order.append(seen.setdefault(id(value), len(seen)))
+        if isinstance(value, dict):
+            # Whole-step PP aligns reordered dictionaries to the traced spec before binding leaves.
+            keys_are_plain = all(type(key) is str for key in value)  # pylint: disable=unidiomatic-typecheck
+            return keys_are_plain and all(_visit(value[key]) for key in sorted(value))
+        return all(_visit(item) for item in value)
+
+    if not _visit(inputs) or len(order) == 1:
+        return None
+    return tuple(order)
+
+
+def _validate_container_aliases(graph_module, inputs: dict) -> None:
+    """Check the original sample before flattening or grouping hides repeated containers."""
+    aliases = getattr(graph_module, "user_container_aliases", None)
+    if aliases is not None and _container_aliases(inputs) != aliases:
+        raise ValueError("Model input container sharing changed since tracing. Recompile before running the graph.")
+
+
+def _input_builder(inputs, leaves, spec, *, symbolic=False):
+    """Select a rebuild operation and its static sharing guard for tracing or PP slicing."""
+    aliases = None if symbolic else _container_aliases(inputs)
+    if aliases is None or len(set(aliases)) == len(aliases):
+        return spec.unflatten, aliases
+
+    def _build(traced_leaves):
+        # Substitute placeholders or slices while copying only the plain container structure.
+        memo = {id(original): proxy for original, proxy in zip(leaves, traced_leaves, strict=True)}
+        return copy.deepcopy(inputs, memo)
+
+    return _build, aliases
+
+
 def _make_fwd_bwd_fn(
     model: nn.Module,
     train_fn: Callable,
     state_fqns: list[str],
     state_is_param: list[bool],
     state_spec: Any,
-    user_inputs_spec: Any,
+    build_user_inputs: Callable,
     mixed_precision: GraphMixedPrecision | None = None,
 ) -> tuple[Callable, list[str], set[str]]:
     """Build the joint callable and its named-loss output metadata."""
@@ -524,9 +564,7 @@ def _make_fwd_bwd_fn(
         state_wrapped = plain_args[:num_state_inputs]
         user_wrapped = plain_args[num_state_inputs:]
         state_t = torch.utils._pytree.tree_unflatten(list(state_wrapped), state_spec)
-        user_args = torch.utils._pytree.tree_unflatten(
-            list(user_wrapped), user_inputs_spec
-        )
+        user_args = build_user_inputs(list(user_wrapped))
         model_state = state_t["model"]
         if mixed_precision is not None:
             model_state = mixed_precision.cast_state(model_state)
@@ -686,8 +724,9 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     num_state_inputs = len(state_flat)
 
     fake_inputs = fake_args[num_state_inputs:]
+    build_user_inputs, aliases = _input_builder(inputs, user_inputs_flat, user_inputs_spec, symbolic=symbolic)
     _fwd_bwd_fn, loss_dict_keys_box, unused_params = _make_fwd_bwd_fn(  # pylint: disable=C0103
-        model, train_fn, state_fqns, state_is_param, state_spec, user_inputs_spec, mixed_precision
+        model, train_fn, state_fqns, state_is_param, state_spec, build_user_inputs, mixed_precision
     )
 
     # make_fx only records ``nn_module_stack`` when the traced callable
@@ -747,6 +786,7 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     # Kept for ``run_traced_graph`` to validate the runtime inputs' pytree
     # structure against the traced one.
     traced_graph.user_inputs_spec = user_inputs_spec
+    traced_graph.user_container_aliases = aliases
     # Key order of the traced ``loss_dict``: its values are emitted as
     # graph outputs AFTER the gradients, so ``run_traced_graph`` can split
     # (loss, grads, loss_dict) and passes can trim the trailing loss_dict
@@ -850,6 +890,9 @@ def run_traced_graph(
             f"  Traced spec: {traced_spec}\n"
             f"  Got spec:    {user_spec}"
         )
+
+    if validate_inputs:
+        _validate_container_aliases(joint_graph.graph_module, inputs)
 
     state_flat, _ = torch.utils._pytree.tree_flatten({"model": model_state})
 
